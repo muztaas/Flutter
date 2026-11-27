@@ -15,7 +15,9 @@ import '../../core/constants/branding.dart';
 import '../../domain/entities/default_file_app.dart';
 import '../../domain/entities/open_with_app.dart';
 import '../../domain/entities/video_file.dart';
+import '../../domain/entities/video_library_scan.dart';
 import '../../domain/entities/video_player_item.dart';
+import '../../domain/entities/video_playlist.dart';
 import '../video_player/video_player_page.dart';
 
 Future<bool> openVideoFile(
@@ -24,19 +26,50 @@ Future<bool> openVideoFile(
   required String path,
   required String name,
   List<VideoPlayerItem>? playlist,
+  VideoLibraryScan? videoLibrary,
   int? currentIndex,
   Future<void> Function(VideoPlayerItem item)? onPlaybackBegan,
   Future<void> Function()? onExternalOpen,
+  Future<void> Function(VideoPlayerItem item)? onShowDetails,
+  Future<VideoPlayerItem?> Function(VideoPlayerItem item)? onRenameVideo,
+  Future<bool> Function(VideoPlayerItem item)? onDeleteVideo,
   bool excludeBuiltIn = false,
   bool? useSavedDefaultApps,
   String? mimeTypeOverride,
   bool allowSaveDefault = true,
+  bool returnToVideoTabAfterPlayback = true,
+  VideoPlaylist? savedPlaylist,
+  bool resumePlaylistPosition = true,
+  bool forceBuiltInPlayer = false,
+  bool autoAdvanceOnCompletion = true,
 }) async {
   final repository = ref.read(openWithRepositoryProvider);
   final extension = _extension(name);
   if (extension.isEmpty && mimeTypeOverride == null) {
     _showOpenError(context, 'Could not determine the video file type');
     return false;
+  }
+
+  if (forceBuiltInPlayer) {
+    await _openBuiltInPlayer(
+      ref,
+      context,
+      path: path,
+      name: name,
+      playlist: playlist,
+      videoLibrary: videoLibrary,
+      currentIndex: currentIndex,
+      onPlaybackBegan: onPlaybackBegan,
+      onShowDetails: onShowDetails,
+      onRenameVideo: onRenameVideo,
+      onDeleteVideo: onDeleteVideo,
+      returnToVideoTabAfterPlayback: returnToVideoTabAfterPlayback,
+      savedPlaylist: savedPlaylist,
+      resumePlaylistPosition: resumePlaylistPosition,
+      autoAdvanceOnCompletion: autoAdvanceOnCompletion,
+      contentOnly: mimeTypeOverride != null,
+    );
+    return true;
   }
 
   if (!excludeBuiltIn &&
@@ -55,8 +88,16 @@ Future<bool> openVideoFile(
             path: path,
             name: name,
             playlist: playlist,
+            videoLibrary: videoLibrary,
             currentIndex: currentIndex,
             onPlaybackBegan: onPlaybackBegan,
+            onShowDetails: onShowDetails,
+            onRenameVideo: onRenameVideo,
+            onDeleteVideo: onDeleteVideo,
+            returnToVideoTabAfterPlayback: returnToVideoTabAfterPlayback,
+            savedPlaylist: savedPlaylist,
+            resumePlaylistPosition: resumePlaylistPosition,
+            autoAdvanceOnCompletion: autoAdvanceOnCompletion,
             contentOnly: mimeTypeOverride != null,
           );
           return true;
@@ -248,8 +289,16 @@ Future<bool> openVideoFile(
       path: path,
       name: name,
       playlist: playlist,
+      videoLibrary: videoLibrary,
       currentIndex: currentIndex,
       onPlaybackBegan: onPlaybackBegan,
+      onShowDetails: onShowDetails,
+      onRenameVideo: onRenameVideo,
+      onDeleteVideo: onDeleteVideo,
+      returnToVideoTabAfterPlayback: returnToVideoTabAfterPlayback,
+      savedPlaylist: savedPlaylist,
+      resumePlaylistPosition: resumePlaylistPosition,
+      autoAdvanceOnCompletion: autoAdvanceOnCompletion,
       contentOnly: mimeTypeOverride != null,
     );
     return true;
@@ -330,8 +379,16 @@ Future<void> _openBuiltInPlayer(
   required String path,
   required String name,
   List<VideoPlayerItem>? playlist,
+  VideoLibraryScan? videoLibrary,
   int? currentIndex,
   Future<void> Function(VideoPlayerItem item)? onPlaybackBegan,
+  Future<void> Function(VideoPlayerItem item)? onShowDetails,
+  Future<VideoPlayerItem?> Function(VideoPlayerItem item)? onRenameVideo,
+  Future<bool> Function(VideoPlayerItem item)? onDeleteVideo,
+  bool returnToVideoTabAfterPlayback = true,
+  VideoPlaylist? savedPlaylist,
+  bool resumePlaylistPosition = true,
+  bool autoAdvanceOnCompletion = true,
   bool contentOnly = false,
 }) {
   return _openBuiltInPlayerAsync(
@@ -340,8 +397,16 @@ Future<void> _openBuiltInPlayer(
     path: path,
     name: name,
     playlist: playlist,
+    videoLibrary: videoLibrary,
     currentIndex: currentIndex,
     onPlaybackBegan: onPlaybackBegan,
+    onShowDetails: onShowDetails,
+    onRenameVideo: onRenameVideo,
+    onDeleteVideo: onDeleteVideo,
+    returnToVideoTabAfterPlayback: returnToVideoTabAfterPlayback,
+    savedPlaylist: savedPlaylist,
+    resumePlaylistPosition: resumePlaylistPosition,
+    autoAdvanceOnCompletion: autoAdvanceOnCompletion,
     contentOnly: contentOnly,
   );
 }
@@ -352,8 +417,16 @@ Future<void> _openBuiltInPlayerAsync(
   required String path,
   required String name,
   List<VideoPlayerItem>? playlist,
+  VideoLibraryScan? videoLibrary,
   int? currentIndex,
   Future<void> Function(VideoPlayerItem item)? onPlaybackBegan,
+  Future<void> Function(VideoPlayerItem item)? onShowDetails,
+  Future<VideoPlayerItem?> Function(VideoPlayerItem item)? onRenameVideo,
+  Future<bool> Function(VideoPlayerItem item)? onDeleteVideo,
+  bool returnToVideoTabAfterPlayback = true,
+  VideoPlaylist? savedPlaylist,
+  bool resumePlaylistPosition = true,
+  bool autoAdvanceOnCompletion = true,
   bool contentOnly = false,
 }) async {
   var items = playlist == null || playlist.isEmpty
@@ -395,33 +468,29 @@ Future<void> _openBuiltInPlayerAsync(
   final resolver = ref.read(resolveVideoFileProvider);
   final information = ref.read(videoInformationProvider);
   final statusRefresh = ref.read(videoStatusRefreshProvider.notifier);
-  for (var index = 0; index < items.length; index++) {
-    final item = items[index];
-    if (item.videoFile != null) continue;
-    final video = await resolver(path: item.path, extensions: extensions);
-    if (video != null) {
-      items[index] = VideoPlayerItem(
-        path: item.path,
-        name: item.name,
-        videoFile: video,
-        knownInformation: item.knownInformation,
-      );
-    }
-    if (!context.mounted) return;
-  }
+  final resolvedVideos = <String, VideoFile>{
+    for (final item in items)
+      if (item.videoFile != null) item.path: item.videoFile!,
+  };
 
   Future<VideoFile> resolveItem(VideoPlayerItem item) async {
     final video =
-        item.videoFile ??
+        resolvedVideos[item.path] ??
         await resolver(path: item.path, extensions: extensions);
     if (video == null) {
       throw StateError('Could not locate ${item.name} in storage.');
     }
+    resolvedVideos[item.path] = video;
     return video;
   }
 
   Future<void> markPlayed(VideoPlayerItem item) async {
     await information.markPlayed(await resolveItem(item));
+    statusRefresh.state++;
+  }
+
+  Future<void> markPlaybackCompleted(VideoPlayerItem item) async {
+    await information.markPlaybackCompleted(await resolveItem(item));
     statusRefresh.state++;
   }
 
@@ -457,7 +526,7 @@ Future<void> _openBuiltInPlayerAsync(
   if (!context.mounted) return;
   final returnToVideos = ref
       .read(videoPageSettingsProvider)
-      .returnToVideosAfterPlaying;
+      .returnToVideoListAfterPlaying;
   await Navigator.of(context, rootNavigator: true).push<void>(
     MaterialPageRoute(
       fullscreenDialog: true,
@@ -465,9 +534,11 @@ Future<void> _openBuiltInPlayerAsync(
         sessionId: DateTime.now().microsecondsSinceEpoch.toString(),
         items: items,
         initialIndex: startIndex!,
+        videoLibrary: videoLibrary,
         onPlaybackBegan: contentOnly
             ? (_) async {}
             : onPlaybackBegan ?? markPlayed,
+        onPlaybackCompleted: contentOnly ? (_) async {} : markPlaybackCompleted,
         onResumePosition: contentOnly
             ? (_) async => Duration.zero
             : loadResumePosition,
@@ -475,10 +546,16 @@ Future<void> _openBuiltInPlayerAsync(
             ? (_, _) async {}
             : saveResumePosition,
         onResetResumePosition: contentOnly ? (_) async {} : resetResumePosition,
+        onShowDetails: onShowDetails,
+        onRenameVideo: onRenameVideo,
+        onDeleteVideo: onDeleteVideo,
+        playlist: savedPlaylist,
+        resumePlaylistPosition: resumePlaylistPosition,
+        autoAdvanceOnCompletion: autoAdvanceOnCompletion,
       ),
     ),
   );
-  if (returnToVideos && context.mounted) {
+  if (returnToVideos && returnToVideoTabAfterPlayback && context.mounted) {
     TabsManager.instance.openVideoTab();
   }
 }

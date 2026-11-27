@@ -46,6 +46,8 @@ abstract interface class VideoRepository {
 
   Future<void> markPlayed(VideoFile video);
 
+  Future<void> markPlaybackCompleted(VideoFile video);
+
   Future<Duration> getResumePosition(VideoFile video);
 
   Future<void> saveResumePosition(VideoFile video, Duration position);
@@ -99,9 +101,7 @@ abstract interface class VideoRepository {
 }
 
 abstract interface class VideoLibrarySnapshotRepository {
-  Future<List<VideoFile>?> loadVideoLibrarySnapshot({
-    required String driveId,
-  });
+  Future<List<VideoFile>?> loadVideoLibrarySnapshot({required String driveId});
 
   Future<void> saveVideoLibrarySnapshot(VideoLibraryScan library);
 }

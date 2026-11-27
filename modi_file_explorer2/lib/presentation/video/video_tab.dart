@@ -15,7 +15,9 @@ import '../../core/filesystem/refresh_coordinator.dart';
 import '../../core/providers/search_provider.dart';
 import '../../core/providers/settings_provider.dart';
 import '../../core/providers/storage_providers.dart';
+import '../../core/providers/file_type_categories_provider.dart';
 import '../../core/providers/video_providers.dart';
+import '../../core/tabs/tabs_manager.dart';
 import '../../core/utils/file_name_comparator.dart';
 import '../../core/utils/font_scaled_spacing.dart';
 import '../../core/utils/display_file_name.dart';
@@ -23,6 +25,7 @@ import '../../core/utils/file_type_colors.dart';
 import '../../core/utils/format_bytes.dart';
 import '../../core/utils/time_format.dart';
 import '../../domain/entities/search_result.dart';
+import '../../domain/entities/comparer_source.dart';
 import '../../domain/entities/search_scope.dart';
 import '../../domain/entities/video_file.dart';
 import '../../domain/entities/video_folder.dart';
@@ -32,6 +35,7 @@ import '../../domain/entities/video_information.dart';
 import '../../domain/entities/video_path_properties.dart';
 import '../../domain/entities/video_status_target.dart';
 import '../../domain/entities/video_player_item.dart';
+import '../../domain/entities/video_playlist.dart';
 import '../../domain/utils/file_visibility.dart';
 import '../../domain/utils/shared_storage_scan_scope.dart';
 import '../common/marquee_text.dart';
@@ -39,6 +43,7 @@ import '../common/name_entry_dialog.dart';
 import '../common/open_video_file.dart';
 import '../common/content_sized_menu.dart';
 import 'video_settings_page.dart';
+import 'video_playlist_content_page.dart';
 import 'widgets/video_sort_picker.dart';
 
 class VideoTab extends ConsumerStatefulWidget {
@@ -74,6 +79,19 @@ class VideoTabState extends ConsumerState<VideoTab>
   bool _isMenuOpen = false;
   bool _selectionMode = false;
   bool _showVideoSettings = false;
+  bool _openPlayerSettingsRequested = false;
+  VideoPlaylist? _openedPlaylist;
+  final Map<String, Future<String>> _playlistSummaryFutures = {};
+
+  void _handlePlayerSettingsRequest() {
+    if (!mounted) return;
+    setState(() {
+      _showVideoSettings = true;
+      _openPlayerSettingsRequested = true;
+    });
+    ref.read(videoPlayerSettingsRequestProvider.notifier).state = 0;
+  }
+
   final ScrollController _itemsScrollController = ScrollController();
   final Set<String> _selectedPaths = {};
   List<VideoStatusTarget> _pendingCopyTargets = [];
@@ -83,6 +101,7 @@ class VideoTabState extends ConsumerState<VideoTab>
   final Object _refreshOwner = Object();
   final GlobalKey _menuButtonKey = GlobalKey();
   final Map<String, GlobalKey> _folderRowKeys = {};
+  final Map<String, GlobalKey> _videoRowKeys = {};
   List<Object>? _stableEntries;
   _VideoListingData? _memoizedListing;
   VideoLibraryScan? _memoizedSourceLibrary;
@@ -228,6 +247,7 @@ class VideoTabState extends ConsumerState<VideoTab>
   }
 
   Future<void> _refresh() async {
+    _playlistSummaryFutures.clear();
     final controller = ref.read(videoTabProvider(widget.sessionId).notifier);
     try {
       final permissionGranted = await _hasStoragePermission();
@@ -269,6 +289,10 @@ class VideoTabState extends ConsumerState<VideoTab>
   }
 
   Future<bool> handleWillPop() async {
+    if (_openedPlaylist != null) {
+      setState(() => _openedPlaylist = null);
+      return true;
+    }
     if (_showVideoSettings) {
       setState(() => _showVideoSettings = false);
       return true;
@@ -372,6 +396,8 @@ class VideoTabState extends ConsumerState<VideoTab>
       ];
     }
     return [
+      if (_selectedPaths.length == 2)
+        const PopupMenuItem(value: 'compare', child: Text('Compare')),
       const PopupMenuItem(value: 'rename', child: Text('Rename')),
       const PopupMenuItem(value: 'delete', child: Text('Delete')),
       const PopupMenuItem(value: 'copy', child: Text('Copy')),
@@ -383,6 +409,40 @@ class VideoTabState extends ConsumerState<VideoTab>
 
   Future<void> _handleMenuAction(String action) async {
     switch (action) {
+      case 'compare':
+        final targets = _selectedTargets();
+        if (targets.length != 2) {
+          _showMessage('One or more selected items are no longer available.');
+          return;
+        }
+        if (targets[0].isFolder != targets[1].isFolder) {
+          _showMessage('Select two files or two folders.');
+          return;
+        }
+        final drive = ref
+            .read(videoTabProvider(widget.sessionId))
+            .library
+            ?.drive;
+        if (drive == null) {
+          _showMessage('The selected video storage is no longer available.');
+          return;
+        }
+        String absolutePath(VideoStatusTarget target) {
+          final relative = target.relativePath.replaceAll('/', Platform.pathSeparator);
+          return relative.isEmpty
+              ? drive.path
+              : '${drive.path}${Platform.pathSeparator}$relative';
+        }
+
+        TabsManager.instance.openComparerTab(
+          left: targets[0].isFolder
+              ? ComparerSource.folder(absolutePath(targets[0]))
+              : ComparerSource.file(absolutePath(targets[0])),
+          right: targets[1].isFolder
+              ? ComparerSource.folder(absolutePath(targets[1]))
+              : ComparerSource.file(absolutePath(targets[1])),
+        );
+        return;
       case 'select':
         setState(() => _selectionMode = true);
         _showMessage('Selection mode enabled');
@@ -430,11 +490,13 @@ class VideoTabState extends ConsumerState<VideoTab>
         return;
       case 'label':
         await Future<void>.delayed(Duration.zero);
+        final selectedCount = _selectedTargets().length;
         await _showAnchoredMenu([
-          const PopupMenuItem(
-            value: 'status:lastPlayed',
-            child: Text('Last played'),
-          ),
+          if (selectedCount == 1)
+            const PopupMenuItem(
+              value: 'status:lastPlayed',
+              child: Text('Last Played'),
+            ),
           const PopupMenuItem(value: 'status:newVideo', child: Text('NEW')),
           const PopupMenuItem(
             value: 'status:inProgress',
@@ -555,6 +617,7 @@ class VideoTabState extends ConsumerState<VideoTab>
       path: _absoluteVideoPath(root, selectedVideo.relativePath),
       name: selectedVideo.name,
       playlist: videoItems,
+      videoLibrary: state.library,
       currentIndex: videoItems.indexWhere(
         (item) => item.videoFile?.relativePath == selectedVideo.relativePath,
       ),
@@ -636,7 +699,7 @@ class VideoTabState extends ConsumerState<VideoTab>
     await _showAnchoredMenu([
       const PopupMenuItem(
         value: 'rowStatus:lastPlayed',
-        child: Text('Last played'),
+        child: Text('Last Played'),
       ),
       const PopupMenuItem(value: 'rowStatus:newVideo', child: Text('NEW')),
       const PopupMenuItem(
@@ -673,7 +736,7 @@ class VideoTabState extends ConsumerState<VideoTab>
         );
       } else {
         final label = switch (status) {
-          VideoStatus.lastPlayed => 'Last played',
+          VideoStatus.lastPlayed => 'Last Played',
           VideoStatus.newVideo => 'NEW',
           VideoStatus.inProgress => 'In Progress',
           VideoStatus.finished => 'Finished',
@@ -712,16 +775,235 @@ class VideoTabState extends ConsumerState<VideoTab>
     final root = state.library?.drive.path;
     if (root == null) return;
     final path = _absoluteVideoPath(root, video.relativePath);
+    var scrollPath = path;
     final opened = await openVideoFile(
       context,
       ref,
       path: path,
       name: video.name,
       playlist: playlist,
+      videoLibrary: state.library,
       currentIndex: playlist.indexWhere((item) => item.path == path),
       onExternalOpen: () => _recordPlaybackStarted(video),
+      onShowDetails: _showPlayerDetails,
+      onRenameVideo: (item) async {
+        final renamedItem = await _renameVideoFromPlayer(item);
+        if (renamedItem != null) scrollPath = renamedItem.path;
+        return renamedItem;
+      },
+      onDeleteVideo: _deleteVideoFromPlayer,
     );
     if (!opened) return;
+    await _scrollVideoToTop(scrollPath);
+  }
+
+  Future<void> _showPlayerDetails(VideoPlayerItem item) async {
+    final video = item.videoFile;
+    if (video == null) {
+      _showMessage('Video details are unavailable');
+      return;
+    }
+    await _showPathProperties(video.driveId, video.relativePath, video: video);
+  }
+
+  Future<VideoPlayerItem?> _renameVideoFromPlayer(VideoPlayerItem item) async {
+    final video = item.videoFile;
+    if (video == null) {
+      _showMessage('This video cannot be renamed from the player');
+      return null;
+    }
+    final newName = await showNameEntryDialog(
+      context,
+      title: 'Rename',
+      initialName: video.name,
+    );
+    if (newName == null) return null;
+    if (newName.isEmpty) {
+      _showMessage('Cannot rename: enter a name');
+      return null;
+    }
+    final newRelativePath = _joinRelativePath(
+      video.parentRelativePath,
+      newName,
+    );
+    try {
+      await ref
+          .read(videoInformationProvider)
+          .renamePath(
+            driveId: video.driveId,
+            relativePath: video.relativePath,
+            newName: newName,
+          );
+    } catch (error) {
+      if (mounted) _showMessage('Could not rename this video: $error');
+      return null;
+    }
+    final oldPath = _absolutePathFor(video.driveId, video.relativePath);
+    final newPath = _absolutePathFor(video.driveId, newRelativePath);
+    if (oldPath != null && newPath != null) {
+      FileChangeNotifier.instance.publish([
+        FileChange(
+          kind: FileChangeKind.renamed,
+          oldPath: oldPath,
+          newPath: newPath,
+        ),
+      ]);
+    }
+    final extensionIndex = newName.lastIndexOf('.');
+    final renamedVideo = VideoFile(
+      driveId: video.driveId,
+      relativePath: newRelativePath,
+      name: newName,
+      extension: extensionIndex < 0
+          ? ''
+          : newName.substring(extensionIndex + 1).toLowerCase(),
+      size: video.size,
+      modified: video.modified,
+      isHidden: newName.startsWith('.'),
+      isInsideNomedia: video.isInsideNomedia,
+    );
+    if (mounted) _showMessage('Video renamed');
+    return VideoPlayerItem(
+      path: newPath ?? item.path,
+      name: newName,
+      videoFile: renamedVideo,
+      knownInformation: item.knownInformation,
+    );
+  }
+
+  Future<bool> _deleteVideoFromPlayer(VideoPlayerItem item) async {
+    final video = item.videoFile;
+    if (video == null) {
+      _showMessage('This video cannot be deleted from the player');
+      return false;
+    }
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Confirm deletion'),
+        content: Text('Delete "${video.name}"?'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('Delete'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return false;
+    try {
+      await ref
+          .read(videoInformationProvider)
+          .deletePath(driveId: video.driveId, relativePath: video.relativePath);
+      final path = _absolutePathFor(video.driveId, video.relativePath);
+      if (path != null) {
+        FileChangeNotifier.instance.publish([
+          FileChange(kind: FileChangeKind.deleted, path: path),
+        ]);
+      }
+      if (mounted) _showMessage('Video deleted');
+      return true;
+    } catch (error) {
+      if (mounted) _showMessage('Could not delete this video: $error');
+      return false;
+    }
+  }
+
+  Future<void> _scrollVideoToTop(String path) async {
+    await WidgetsBinding.instance.endOfFrame;
+    if (!mounted) return;
+    final targetKey = _videoRowKeys.putIfAbsent(path, GlobalKey.new);
+
+    Future<bool> revealTarget() async {
+      final itemContext = targetKey.currentContext;
+      if (itemContext == null || !itemContext.mounted) return false;
+      await Scrollable.ensureVisible(
+        itemContext,
+        alignment: 0,
+        duration: const Duration(milliseconds: 220),
+        curve: Curves.easeOut,
+      );
+      return true;
+    }
+
+    if (await revealTarget()) return;
+    if (!_itemsScrollController.hasClients) return;
+
+    final listing = _memoizedListing;
+    final entries = listing?.entries ?? _stableEntries;
+    final rootPath =
+        listing?.library.drive.path ??
+        ref.read(videoTabProvider(widget.sessionId)).library?.drive.path;
+    if (entries == null || rootPath == null) return;
+    final targetIndex = entries.indexWhere(
+      (entry) =>
+          entry is VideoFile &&
+          _absoluteVideoPath(rootPath, entry.relativePath) == path,
+    );
+    if (targetIndex < 0) return;
+
+    final scrollPosition = _itemsScrollController.position;
+    final estimatedOffset = entries.length <= 1
+        ? scrollPosition.minScrollExtent
+        : scrollPosition.maxScrollExtent * targetIndex / (entries.length - 1);
+    _itemsScrollController.jumpTo(
+      estimatedOffset
+          .clamp(scrollPosition.minScrollExtent, scrollPosition.maxScrollExtent)
+          .toDouble(),
+    );
+
+    for (var attempt = 0; attempt < 8; attempt++) {
+      await WidgetsBinding.instance.endOfFrame;
+      if (!mounted || !_itemsScrollController.hasClients) return;
+      if (await revealTarget()) return;
+
+      final visibleEntries = <(int, double)>[];
+      for (var index = 0; index < entries.length; index++) {
+        final entry = entries[index];
+        final key = switch (entry) {
+          VideoFile() =>
+            _videoRowKeys[_absoluteVideoPath(rootPath, entry.relativePath)],
+          VideoFolder() => _folderRowKeys[entry.relativePath],
+          _ => null,
+        };
+        final renderObject = key?.currentContext?.findRenderObject();
+        if (renderObject is RenderBox && renderObject.hasSize) {
+          visibleEntries.add((
+            index,
+            renderObject.localToGlobal(Offset.zero).dy,
+          ));
+        }
+      }
+      if (visibleEntries.length < 2) continue;
+
+      final first = visibleEntries.first;
+      final last = visibleEntries.last;
+      final indexDelta = last.$1 - first.$1;
+      final topDelta = last.$2 - first.$2;
+      if (indexDelta == 0 || topDelta.abs() < 1) continue;
+
+      final viewportContext =
+          _itemsScrollController.position.context.storageContext;
+      if (!viewportContext.mounted) continue;
+      final viewportObject = viewportContext.findRenderObject();
+      if (viewportObject is! RenderBox || !viewportObject.hasSize) continue;
+      final pixelsPerEntry = topDelta / indexDelta;
+      final estimatedTargetTop =
+          first.$2 + (targetIndex - first.$1) * pixelsPerEntry;
+      final correction =
+          estimatedTargetTop - viewportObject.localToGlobal(Offset.zero).dy;
+      final position = _itemsScrollController.position;
+      final nextOffset = (_itemsScrollController.offset + correction)
+          .clamp(position.minScrollExtent, position.maxScrollExtent)
+          .toDouble();
+      if ((nextOffset - _itemsScrollController.offset).abs() < 1) return;
+      _itemsScrollController.jumpTo(nextOffset);
+    }
+    await revealTarget();
   }
 
   Future<void> _showVideoAction(VideoFile video, String action) async {
@@ -1242,6 +1524,411 @@ class VideoTabState extends ConsumerState<VideoTab>
       );
   }
 
+  Widget _playlistMenuButton(
+    List<VideoPlaylist> playlists, {
+    bool loading = false,
+    Object? error,
+  }) => ContentSizedMenuButton<String>(
+    builder: (context, openMenu) => IconButton(
+      tooltip: 'Playlists',
+      onPressed: openMenu,
+      icon: const Icon(Icons.queue_music),
+    ),
+    onSelected: (action) => unawaited(_handlePlaylistMenuAction(action)),
+    itemBuilder: (context) {
+      final expandedPlaylistOptions = <String>{};
+      return [
+        if (loading)
+          const PopupMenuItem(
+            enabled: false,
+            child: Text('Loading playlists…'),
+          ),
+        if (error != null)
+          PopupMenuItem(
+            enabled: false,
+            child: Text('Could not load playlists: $error'),
+          ),
+        for (final playlist in playlists)
+          PopupMenuItem(
+            value: 'open|${playlist.id}',
+            child: playlist.isTemporary
+                ? Row(
+                    children: [
+                      Expanded(
+                        child: FutureBuilder<String>(
+                          future: _playlistSummaryFutures.putIfAbsent(
+                            playlist.id,
+                            () => _playlistSummary(playlist),
+                          ),
+                          builder: (context, snapshot) =>
+                              _buildPlaylistMenuLabel(
+                                context,
+                                playlist,
+                                snapshot,
+                              ),
+                        ),
+                      ),
+                      IconButton(
+                        tooltip: 'Save playlist',
+                        visualDensity: VisualDensity.compact,
+                        onPressed: () => unawaited(
+                          _handlePlaylistMenuAction('save|${playlist.id}'),
+                        ),
+                        icon: const Icon(Icons.save_outlined, size: 20),
+                      ),
+                      IconButton(
+                        tooltip: 'Remove temporary playlist',
+                        visualDensity: VisualDensity.compact,
+                        onPressed: () => unawaited(
+                          _handlePlaylistMenuAction('remove|${playlist.id}'),
+                        ),
+                        icon: const Icon(Icons.close, size: 20),
+                      ),
+                    ],
+                  )
+                : StatefulBuilder(
+                    builder: (context, setMenuState) {
+                      final optionsExpanded = expandedPlaylistOptions.contains(
+                        playlist.id,
+                      );
+                      return Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Row(
+                            children: [
+                              Expanded(
+                                child: FutureBuilder<String>(
+                                  future: _playlistSummaryFutures.putIfAbsent(
+                                    playlist.id,
+                                    () => _playlistSummary(playlist),
+                                  ),
+                                  builder: (context, snapshot) =>
+                                      _buildPlaylistMenuLabel(
+                                        context,
+                                        playlist,
+                                        snapshot,
+                                      ),
+                                ),
+                              ),
+                              IconButton(
+                                tooltip: 'Playlist options',
+                                visualDensity: VisualDensity.compact,
+                                onPressed: () => setMenuState(() {
+                                  if (optionsExpanded) {
+                                    expandedPlaylistOptions.remove(playlist.id);
+                                  } else {
+                                    expandedPlaylistOptions.add(playlist.id);
+                                  }
+                                }),
+                                icon: const Icon(Icons.more_vert, size: 20),
+                              ),
+                            ],
+                          ),
+                          if (optionsExpanded)
+                            Wrap(
+                              alignment: WrapAlignment.end,
+                              children: [
+                                TextButton(
+                                  style: TextButton.styleFrom(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 8,
+                                    ),
+                                    visualDensity: VisualDensity.compact,
+                                  ),
+                                  onPressed: () {
+                                    dismissContentSizedMenu();
+                                    unawaited(
+                                      _handlePlaylistMenuAction(
+                                        'rename|${playlist.id}',
+                                      ),
+                                    );
+                                  },
+                                  child: const Text('Rename'),
+                                ),
+                                TextButton(
+                                  style: TextButton.styleFrom(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 8,
+                                    ),
+                                    visualDensity: VisualDensity.compact,
+                                  ),
+                                  onPressed: () {
+                                    dismissContentSizedMenu();
+                                    unawaited(
+                                      _handlePlaylistMenuAction(
+                                        'delete|${playlist.id}',
+                                      ),
+                                    );
+                                  },
+                                  child: const Text('Delete'),
+                                ),
+                              ],
+                            ),
+                        ],
+                      );
+                    },
+                  ),
+          ),
+        const PopupMenuItem(
+          value: 'new',
+          child: Row(
+            children: [
+              Icon(Icons.add),
+              SizedBox(width: 8),
+              Text('New playlist'),
+            ],
+          ),
+        ),
+      ];
+    },
+  );
+
+  Widget _buildPlaylistMenuLabel(
+    BuildContext context,
+    VideoPlaylist playlist,
+    AsyncSnapshot<String> snapshot,
+  ) => Column(
+    crossAxisAlignment: CrossAxisAlignment.start,
+    mainAxisSize: MainAxisSize.min,
+    children: [
+      Text(
+        playlist.isTemporary ? '${playlist.name} (Temporary)' : playlist.name,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+      ),
+      Text(
+        snapshot.hasError
+            ? 'Duration unavailable'
+            : snapshot.data ?? 'Loading duration…',
+        style: Theme.of(context).textTheme.bodySmall,
+      ),
+    ],
+  );
+
+  Future<String> _playlistSummary(VideoPlaylist playlist) async {
+    final drives = await ref
+        .read(storageRepositoryProvider)
+        .listStorageDevices(includeUsage: false);
+    final extensions = ref
+        .read(fileTypeCategoriesProvider)
+        .where((category) => category.name == 'Video')
+        .expand((category) => category.extensions)
+        .toSet();
+    final durations = await Future.wait(
+      playlist.videos.map((entry) async {
+        final drive = drives
+            .where((item) => item.id == entry.driveId)
+            .firstOrNull;
+        if (drive == null) return null;
+        final path = _absoluteVideoPath(drive.path, entry.relativePath);
+        final video = await ref.read(resolveVideoFileProvider)(
+          path: path,
+          extensions: extensions,
+        );
+        return video == null
+            ? null
+            : (await ref
+                      .read(videoInformationProvider)
+                      .getCachedInformation(video))
+                  ?.information
+                  ?.durationMilliseconds;
+      }),
+    );
+    final durationText = durations.any((duration) => duration == null)
+        ? '—'
+        : _formatPlaylistDuration(
+            durations.fold<int>(0, (total, duration) => total + duration!),
+          );
+    return '${playlist.videos.length} videos · $durationText';
+  }
+
+  String _formatPlaylistDuration(int milliseconds) {
+    final duration = Duration(milliseconds: milliseconds);
+    final hours = duration.inHours;
+    final minutes = duration.inMinutes.remainder(60);
+    final seconds = duration.inSeconds.remainder(60);
+    return hours > 0
+        ? '$hours:${minutes.toString().padLeft(2, '0')}:'
+              '${seconds.toString().padLeft(2, '0')}'
+        : '$minutes:${seconds.toString().padLeft(2, '0')}';
+  }
+
+  Future<void> _handlePlaylistMenuAction(String action) async {
+    final separator = action.indexOf('|');
+    final command = separator < 0 ? action : action.substring(0, separator);
+    final id = separator < 0 ? null : action.substring(separator + 1);
+    final repository = ref.read(videoPlaylistRepositoryProvider);
+    try {
+      if (command == 'new') {
+        final name = await showNameEntryDialog(context, title: 'New playlist');
+        if (!mounted || name == null) return;
+        final playlist = await repository.create(name: name, videos: const []);
+        ref.invalidate(videoPlaylistsProvider);
+        setState(() => _openedPlaylist = playlist);
+        return;
+      }
+      if (id == null) return;
+      final playlists = await repository.list();
+      if (!mounted) return;
+      final playlist = playlists.where((item) => item.id == id).firstOrNull;
+      if (playlist == null) {
+        _showMessage('This playlist is no longer available');
+        ref.invalidate(videoPlaylistsProvider);
+        return;
+      }
+      switch (command) {
+        case 'open':
+          setState(() => _openedPlaylist = playlist);
+          return;
+        case 'save':
+          final name = await showNameEntryDialog(
+            context,
+            title: 'Save playlist',
+            initialName: playlist.name,
+          );
+          if (!mounted || name == null) return;
+          await repository.save(
+            playlist.copyWith(name: name, isTemporary: false),
+          );
+          final saved = (await repository.list()).firstWhere(
+            (item) => item.id == playlist.id,
+          );
+          if (_openedPlaylist?.id == playlist.id) {
+            setState(() => _openedPlaylist = saved);
+          }
+          _playlistSummaryFutures.remove(playlist.id);
+          ref.invalidate(videoPlaylistsProvider);
+          _showMessage('Playlist saved');
+          return;
+        case 'remove':
+          final remove = await _confirmPlaylistRemoval(
+            playlist.name,
+            action: 'Remove',
+          );
+          if (remove != true || !mounted) return;
+          await repository.remove(playlist.id);
+          if (_openedPlaylist?.id == playlist.id) {
+            setState(() => _openedPlaylist = null);
+          }
+          ref.invalidate(videoPlaylistsProvider);
+          return;
+        case 'rename':
+          final name = await showNameEntryDialog(
+            context,
+            title: 'Rename playlist',
+            initialName: playlist.name,
+          );
+          if (!mounted || name == null) return;
+          final renamed = await repository.rename(playlist.id, name);
+          if (_openedPlaylist?.id == id) {
+            setState(() => _openedPlaylist = renamed);
+          }
+          _playlistSummaryFutures.remove(id);
+          ref.invalidate(videoPlaylistsProvider);
+          return;
+        case 'delete':
+          final delete = await _confirmPlaylistRemoval(
+            playlist.name,
+            action: 'Delete',
+          );
+          if (delete != true || !mounted) return;
+          await repository.remove(playlist.id);
+          if (_openedPlaylist?.id == playlist.id) {
+            setState(() => _openedPlaylist = null);
+          }
+          _playlistSummaryFutures.remove(id);
+          ref.invalidate(videoPlaylistsProvider);
+          return;
+      }
+    } catch (error) {
+      if (mounted) _showMessage('Could not update playlist: $error');
+    }
+  }
+
+  Future<bool?> _confirmPlaylistRemoval(
+    String name, {
+    required String action,
+  }) => showDialog<bool>(
+    context: context,
+    builder: (dialogContext) => AlertDialog(
+      title: Text('$action playlist?'),
+      content: Text('$action "$name"?'),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(dialogContext, false),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.pop(dialogContext, true),
+          child: Text(action),
+        ),
+      ],
+    ),
+  );
+
+  Future<void> _persistOpenedPlaylist(List<VideoPlaylistEntry> entries) async {
+    final playlist = _openedPlaylist;
+    if (playlist == null) return;
+    final hasCurrent = entries.any(
+      (entry) =>
+          entry.driveId == playlist.currentDriveId &&
+          entry.relativePath == playlist.currentRelativePath,
+    );
+    final updated = playlist.copyWith(
+      videos: entries,
+      currentDriveId: hasCurrent
+          ? playlist.currentDriveId
+          : entries.firstOrNull?.driveId,
+      currentRelativePath: hasCurrent
+          ? playlist.currentRelativePath
+          : entries.firstOrNull?.relativePath,
+      clearCurrentVideo: entries.isEmpty,
+      positionMilliseconds: hasCurrent ? playlist.positionMilliseconds : 0,
+    );
+    try {
+      await ref.read(videoPlaylistRepositoryProvider).save(updated);
+      if (!mounted) return;
+      setState(() => _openedPlaylist = updated);
+      _playlistSummaryFutures.remove(playlist.id);
+      ref.invalidate(videoPlaylistsProvider);
+    } catch (error) {
+      if (mounted) _showMessage('Could not update playlist: $error');
+    }
+  }
+
+  Future<void> _playOpenedPlaylist(
+    VideoPlaylist playlist,
+    List<VideoPlayerItem> items,
+    int index,
+    bool resumePlaylistPosition,
+  ) async {
+    if (index < 0 || index >= items.length) return;
+    final current = items[index];
+    await openVideoFile(
+      context,
+      ref,
+      path: current.path,
+      name: current.name,
+      playlist: items,
+      videoLibrary: ref.read(videoTabProvider(widget.sessionId)).library,
+      currentIndex: index,
+      savedPlaylist: playlist,
+      resumePlaylistPosition: resumePlaylistPosition,
+      forceBuiltInPlayer: true,
+      onShowDetails: _showPlayerDetails,
+      onRenameVideo: _renameVideoFromPlayer,
+      onDeleteVideo: _deleteVideoFromPlayer,
+    );
+    if (!mounted) return;
+    final playlists = await ref.read(videoPlaylistRepositoryProvider).list();
+    setState(() {
+      _openedPlaylist = playlists
+          .where((item) => item.id == playlist.id)
+          .firstOrNull;
+    });
+    ref.invalidate(videoPlaylistsProvider);
+  }
+
   @override
   Widget build(BuildContext context) {
     super.build(context);
@@ -1251,6 +1938,44 @@ class VideoTabState extends ConsumerState<VideoTab>
         .clamp(40, kToolbarHeight)
         .toDouble();
     final state = ref.watch(videoTabProvider(widget.sessionId));
+    final playlistState = ref.watch(videoPlaylistsProvider);
+    final playlists =
+        List<VideoPlaylist>.of(
+          playlistState.valueOrNull ?? const <VideoPlaylist>[],
+        )..sort((left, right) {
+          if (left.isTemporary != right.isTemporary) {
+            return left.isTemporary ? 1 : -1;
+          }
+          return compareStorageNames(left.name, right.name);
+        });
+    ref.listen<AsyncValue<List<VideoPlaylist>>>(videoPlaylistsProvider, (
+      previous,
+      next,
+    ) {
+      _playlistSummaryFutures.clear();
+      final opened = _openedPlaylist;
+      final updatedPlaylists = next.valueOrNull;
+      if (opened == null || updatedPlaylists == null) return;
+      final updated = updatedPlaylists
+          .where((playlist) => playlist.id == opened.id)
+          .firstOrNull;
+      final unchanged =
+          updated != null &&
+          opened.name == updated.name &&
+          opened.isTemporary == updated.isTemporary &&
+          opened.currentDriveId == updated.currentDriveId &&
+          opened.currentRelativePath == updated.currentRelativePath &&
+          opened.positionMilliseconds == updated.positionMilliseconds &&
+          opened.videos.length == updated.videos.length &&
+          List.generate(opened.videos.length, (index) => index).every(
+            (index) => opened.videos[index].key == updated.videos[index].key,
+          );
+      if (unchanged) return;
+      setState(() => _openedPlaylist = updated);
+    });
+    ref.listen<int>(videoStatusRefreshProvider, (_, _) {
+      _playlistSummaryFutures.clear();
+    });
     final indexing = ref.watch(videoIndexingProvider(widget.sessionId));
     final selectableEntries = _selectionMode
         ? _currentSelectableEntries(state, settings)
@@ -1291,6 +2016,16 @@ class VideoTabState extends ConsumerState<VideoTab>
             .reconcileVisibility(next);
       }
     });
+    ref.listen<int>(videoPlayerSettingsRequestProvider, (previous, next) {
+      if (next != 0 && previous != next) _handlePlayerSettingsRequest();
+    });
+    if (ref.read(videoPlayerSettingsRequestProvider) != 0) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && ref.read(videoPlayerSettingsRequestProvider) != 0) {
+          _handlePlayerSettingsRequest();
+        }
+      });
+    }
     ref.listen<AppSettings>(appSettingsProvider, (previous, next) {
       final currentState = ref.read(videoTabProvider(widget.sessionId));
       if (previous?.hideAndroidFoldersInCategoryPages !=
@@ -1322,10 +2057,13 @@ class VideoTabState extends ConsumerState<VideoTab>
                 _compactIconButton(
                   tooltip: _selectionMode
                       ? 'Exit selection mode'
-                      : _showVideoSettings
+                      : _showVideoSettings || _openedPlaylist != null
                       ? 'Back to Videos'
                       : 'Open settings',
-                  icon: _selectionMode || _showVideoSettings
+                  icon:
+                      _selectionMode ||
+                          _showVideoSettings ||
+                          _openedPlaylist != null
                       ? Icons.arrow_back
                       : Icons.menu,
                   iconSize: iconSize,
@@ -1333,10 +2071,13 @@ class VideoTabState extends ConsumerState<VideoTab>
                       ? _exitSelection
                       : _showVideoSettings
                       ? () => setState(() => _showVideoSettings = false)
+                      : _openedPlaylist != null
+                      ? () => setState(() => _openedPlaylist = null)
                       : () => ref.read(settingsPanelProvider.notifier).toggle(),
                 ),
                 if (!_selectionMode &&
                     !_showVideoSettings &&
+                    _openedPlaylist == null &&
                     settings.viewMode != 'files' &&
                     state.pathSegments.isNotEmpty)
                   _compactIconButton(
@@ -1356,9 +2097,18 @@ class VideoTabState extends ConsumerState<VideoTab>
                           'Video settings',
                           style: TextStyle(fontSize: 19),
                         )
+                      : _openedPlaylist != null
+                      ? Text(
+                          _openedPlaylist!.name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontSize: 19),
+                        )
                       : _buildTitle(context, state),
                 ),
-                if (!_selectionMode && !_showVideoSettings)
+                if (!_selectionMode &&
+                    !_showVideoSettings &&
+                    _openedPlaylist == null)
                   _compactIconButton(
                     tooltip: 'Play',
                     icon: Icons.play_arrow,
@@ -1366,14 +2116,26 @@ class VideoTabState extends ConsumerState<VideoTab>
                     onPressed: _playRecent,
                     onLongPress: () => unawaited(_showPlayHint()),
                   ),
-                if (!_selectionMode && !_showVideoSettings)
+                if (!_selectionMode &&
+                    !_showVideoSettings &&
+                    _openedPlaylist == null)
+                  _playlistMenuButton(
+                    playlists,
+                    loading: playlistState.isLoading,
+                    error: playlistState.error,
+                  ),
+                if (!_selectionMode &&
+                    !_showVideoSettings &&
+                    _openedPlaylist == null)
                   _compactIconButton(
                     tooltip: 'Refresh',
                     icon: Icons.refresh,
                     iconSize: iconSize,
                     onPressed: state.isLoading ? null : _refresh,
                   ),
-                if (!_selectionMode && !_showVideoSettings)
+                if (!_selectionMode &&
+                    !_showVideoSettings &&
+                    _openedPlaylist == null)
                   _compactIconButton(
                     tooltip: 'Search videos',
                     icon: Icons.search,
@@ -1389,14 +2151,16 @@ class VideoTabState extends ConsumerState<VideoTab>
                           );
                     },
                   ),
-                if (!_selectionMode && !_showVideoSettings)
+                if (!_selectionMode &&
+                    !_showVideoSettings &&
+                    _openedPlaylist == null)
                   _compactIconButton(
                     tooltip: 'Video page settings',
                     icon: Icons.tune,
                     iconSize: iconSize,
                     onPressed: () => setState(() => _showVideoSettings = true),
                   ),
-                if (!_showVideoSettings)
+                if (!_showVideoSettings && _openedPlaylist == null)
                   _compactIconButton(
                     key: _menuButtonKey,
                     tooltip: 'More options',
@@ -1410,8 +2174,24 @@ class VideoTabState extends ConsumerState<VideoTab>
         ),
       ),
       body: _showVideoSettings
-          ? const VideoSettingsPage()
-          : _buildBody(context, state, settings, indexing, statusRecords),
+          ? VideoSettingsPage(openPlayerSection: _openPlayerSettingsRequested)
+          : _openedPlaylist == null
+          ? _buildBody(context, state, settings, indexing, statusRecords)
+          : VideoPlaylistContentPage(
+              key: ValueKey(_openedPlaylist!.id),
+              playlist: _openedPlaylist!,
+              library: state.library,
+              settings: settings,
+              appSettings: ref.watch(appSettingsProvider),
+              onChanged: (entries) =>
+                  unawaited(_persistOpenedPlaylist(entries)),
+              onPlay: (items, index, resumePosition) => _playOpenedPlaylist(
+                _openedPlaylist!,
+                items,
+                index,
+                resumePosition,
+              ),
+            ),
       bottomNavigationBar: _buildBottomBar(context, state, settings),
     );
   }
@@ -1421,7 +2201,7 @@ class VideoTabState extends ConsumerState<VideoTab>
     VideoLibraryTabState state,
     VideoPageSettings settings,
   ) {
-    if (_showVideoSettings) return null;
+    if (_showVideoSettings || _openedPlaylist != null) return null;
     final showPathBar =
         settings.showPathBar &&
         !_selectionMode &&
@@ -1703,6 +2483,7 @@ class VideoTabState extends ConsumerState<VideoTab>
       directVideoCountsByFolder: data.directVideoCountsByFolder,
       videoSizesByFolder: data.videoSizesByFolder,
       latestPlayedByFolder: data.latestPlayedByFolder,
+      folderStatusesByPath: data.folderStatusesByPath,
       childFolderCountsByPath: data.childFolderCountsByPath,
       foldersByParentPath: data.foldersByParentPath,
       videosByParentPath: data.videosByParentPath,
@@ -1827,6 +2608,9 @@ class VideoTabState extends ConsumerState<VideoTab>
           size: videoSizesByFolder[entry.relativePath] ?? 0,
           newVideoCount:
               directVideoCountsByFolder['new:${entry.relativePath}'] ?? 0,
+          status:
+              listing.folderStatusesByPath[entry.relativePath] ??
+              VideoStatus.none,
           settings: settings,
           selected: _selectedPaths.contains('folder:${entry.relativePath}'),
           selectionMode: _selectionMode,
@@ -1856,7 +2640,10 @@ class VideoTabState extends ConsumerState<VideoTab>
       }
       final video = entry as VideoFile;
       return _VideoFileRow(
-        key: ValueKey('video-file:${video.driveId}:${video.relativePath}'),
+        key: _videoRowKeys.putIfAbsent(
+          _absoluteVideoPath(library.drive.path, video.relativePath),
+          GlobalKey.new,
+        ),
         video: video,
         driveName: library.drive.name,
         settings: settings,
@@ -2161,6 +2948,7 @@ class _VideoListingData {
     required this.directVideoCountsByFolder,
     required this.videoSizesByFolder,
     required this.latestPlayedByFolder,
+    required this.folderStatusesByPath,
     required this.childFolderCountsByPath,
     required this.foldersByParentPath,
     required this.videosByParentPath,
@@ -2178,6 +2966,7 @@ class _VideoListingData {
   final Map<String, int> directVideoCountsByFolder;
   final Map<String, int> videoSizesByFolder;
   final Map<String, DateTime> latestPlayedByFolder;
+  final Map<String, VideoStatus> folderStatusesByPath;
   final Map<String, int> childFolderCountsByPath;
   final Map<String, List<VideoFolder>> foldersByParentPath;
   final Map<String, List<VideoFile>> videosByParentPath;
@@ -2199,6 +2988,7 @@ class _VideoListingData {
     directVideoCountsByFolder: directVideoCountsByFolder,
     videoSizesByFolder: videoSizesByFolder,
     latestPlayedByFolder: latestPlayedByFolder,
+    folderStatusesByPath: folderStatusesByPath,
     childFolderCountsByPath: childFolderCountsByPath,
     foldersByParentPath: foldersByParentPath,
     videosByParentPath: videosByParentPath,
@@ -2240,6 +3030,7 @@ _VideoListingData _buildVideoListingTree(
   final videoSizesByFolder = <String, int>{};
   final directVideoCountsByFolder = <String, int>{};
   final latestPlayedByFolder = <String, DateTime>{};
+  final folderVideoStatuses = <String, Map<VideoStatus, int>>{};
   for (final video in visibleVideos) {
     var parent = video.parentRelativePath;
     if (statusRecords[video.relativePath]?.status == VideoStatus.newVideo) {
@@ -2273,6 +3064,13 @@ _VideoListingData _buildVideoListingTree(
           (latestPlayedByFolder[parent]?.isBefore(playedAt) ?? true)) {
         latestPlayedByFolder[parent] = playedAt;
       }
+      folderVideoStatuses
+          .putIfAbsent(parent, () => <VideoStatus, int>{})
+          .update(
+            statusRecords[video.relativePath]?.status ?? VideoStatus.none,
+            (count) => count + 1,
+            ifAbsent: () => 1,
+          );
       final separator = parent.lastIndexOf('/');
       parent = separator < 0 ? '' : parent.substring(0, separator);
     }
@@ -2330,11 +3128,31 @@ _VideoListingData _buildVideoListingTree(
     directVideoCountsByFolder: directVideoCountsByFolder,
     videoSizesByFolder: videoSizesByFolder,
     latestPlayedByFolder: latestPlayedByFolder,
+    folderStatusesByPath: {
+      for (final entry in folderVideoStatuses.entries)
+        entry.key: _aggregateVideoFolderStatus(entry.value),
+    },
     childFolderCountsByPath: childFolderCountsByPath,
     foldersByParentPath: foldersByParentPath,
     videosByParentPath: videosByParentPath,
     entries: const [],
   );
+}
+
+VideoStatus _aggregateVideoFolderStatus(Map<VideoStatus, int> counts) {
+  if ((counts[VideoStatus.lastPlayed] ?? 0) > 0) {
+    return VideoStatus.lastPlayed;
+  }
+  if ((counts[VideoStatus.inProgress] ?? 0) > 0) {
+    return VideoStatus.inProgress;
+  }
+  final relevantCount =
+      (counts[VideoStatus.none] ?? 0) + (counts[VideoStatus.finished] ?? 0);
+  if (relevantCount > 0 &&
+      (counts[VideoStatus.finished] ?? 0) == relevantCount) {
+    return VideoStatus.finished;
+  }
+  return VideoStatus.none;
 }
 
 Widget _newVideoBorder(double radius) => IgnorePointer(
@@ -2596,7 +3414,12 @@ class _VideoFileRowState extends ConsumerState<_VideoFileRow> {
           ),
         ),
         SizedBox(height: fontScaledSpacing(context, 4)),
-        _VideoNameText(name: name, settings: settings, color: nameColor),
+        _VideoNameText(
+          name: name,
+          settings: settings,
+          color: nameColor,
+          isVideo: true,
+        ),
         if (details.isNotEmpty)
           Padding(
             padding: EdgeInsets.only(top: fontScaledSpacing(context, 2)),
@@ -2825,6 +3648,7 @@ class _VideoFileRowState extends ConsumerState<_VideoFileRow> {
                                   name: name,
                                   settings: settings,
                                   color: nameColor,
+                                  isVideo: true,
                                 ),
                                 if (details.isNotEmpty)
                                   Padding(
@@ -2913,6 +3737,7 @@ class _VideoFolderRow extends StatelessWidget {
     required this.directVideoCount,
     required this.size,
     required this.newVideoCount,
+    required this.status,
     required this.settings,
     required this.selected,
     required this.selectionMode,
@@ -2928,6 +3753,7 @@ class _VideoFolderRow extends StatelessWidget {
   final int directVideoCount;
   final int size;
   final int newVideoCount;
+  final VideoStatus status;
   final VideoPageSettings settings;
   final bool selected;
   final bool selectionMode;
@@ -2940,6 +3766,21 @@ class _VideoFolderRow extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final name = _videoDisplayName(folder.name, settings);
+    final labelColor = switch (status) {
+      VideoStatus.lastPlayed => theme.colorScheme.error,
+      VideoStatus.inProgress =>
+        theme.brightness == Brightness.dark
+            ? Colors.lightBlue.shade400
+            : Colors.lightBlue.shade700,
+      VideoStatus.finished =>
+        theme.brightness == Brightness.dark
+            ? Colors.grey.shade700
+            : Colors.grey.shade600,
+      _ => theme.colorScheme.onSurface,
+    };
+    final iconColor = status == VideoStatus.none
+        ? fileTypeColor(context, FileTypeColor.folder)
+        : labelColor;
     final details = <String>[];
     if (settings.showContents) {
       details.add('$childFolderCount folders - $directVideoCount videos');
@@ -2972,10 +3813,7 @@ class _VideoFolderRow extends StatelessWidget {
                             child: Icon(
                               Icons.folder_outlined,
                               size: 64,
-                              color: fileTypeColor(
-                                context,
-                                FileTypeColor.folder,
-                              ),
+                              color: iconColor,
                             ),
                           ),
                           if (newVideoCount > 0)
@@ -2998,7 +3836,11 @@ class _VideoFolderRow extends StatelessWidget {
                       ),
                     ),
                     const SizedBox(height: 4),
-                    _VideoNameText(name: name, settings: settings),
+                    _VideoNameText(
+                      name: name,
+                      settings: settings,
+                      color: labelColor,
+                    ),
                     if (details.isNotEmpty)
                       Padding(
                         padding: const EdgeInsets.only(top: 2),
@@ -3048,10 +3890,7 @@ class _VideoFolderRow extends StatelessWidget {
                             child: Icon(
                               Icons.folder_outlined,
                               size: 20,
-                              color: fileTypeColor(
-                                context,
-                                FileTypeColor.folder,
-                              ),
+                              color: iconColor,
                             ),
                           ),
                           if (newVideoCount > 0)
@@ -3069,7 +3908,11 @@ class _VideoFolderRow extends StatelessWidget {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          _VideoNameText(name: name, settings: settings),
+                          _VideoNameText(
+                            name: name,
+                            settings: settings,
+                            color: labelColor,
+                          ),
                           if (details.isNotEmpty)
                             Padding(
                               padding: const EdgeInsets.only(top: 2),
@@ -3153,17 +3996,22 @@ class _VideoNameText extends StatelessWidget {
     required this.name,
     required this.settings,
     this.color,
+    this.isVideo = false,
   });
 
   final String name;
   final VideoPageSettings settings;
   final Color? color;
+  final bool isVideo;
 
   @override
   Widget build(BuildContext context) {
-    final style = _videoNameStyle(
-      Theme.of(context),
-    )?.copyWith(color: color ?? Theme.of(context).colorScheme.onSurface);
+    final theme = Theme.of(context);
+    final nameStyle = _videoNameStyle(theme);
+    final style = nameStyle?.copyWith(
+      color: color ?? theme.colorScheme.onSurface,
+      fontSize: (nameStyle.fontSize ?? 16) + (isVideo ? -1 : 0),
+    );
     if (settings.scrollLongNames) {
       return MarqueeText(
         name,
@@ -3181,24 +4029,12 @@ class _NewVideosBadge extends StatelessWidget {
   final int count;
 
   @override
-  Widget build(BuildContext context) => DecoratedBox(
-    decoration: BoxDecoration(
+  Widget build(BuildContext context) => Text(
+    '$count',
+    style: TextStyle(
       color: Theme.of(context).colorScheme.error,
-      shape: BoxShape.circle,
-    ),
-    child: SizedBox(
-      width: 18,
-      height: 18,
-      child: Center(
-        child: Text(
-          count > 99 ? '99+' : '$count',
-          style: TextStyle(
-            color: Theme.of(context).colorScheme.onError,
-            fontSize: 8,
-            fontWeight: FontWeight.bold,
-          ),
-        ),
-      ),
+      fontSize: 9,
+      fontWeight: FontWeight.bold,
     ),
   );
 }

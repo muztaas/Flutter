@@ -5,18 +5,22 @@ import 'package:flutter/services.dart';
 
 import '../../../domain/entities/video_player_item.dart';
 import '../../../domain/entities/video_player_state.dart';
+import '../../../domain/entities/video_subtitle_track.dart';
 import '../../../domain/repositories/video_player_repository.dart';
 
 class AndroidVideoPlayerController implements VideoPlayerController {
   AndroidVideoPlayerController()
     : _sessionId = DateTime.now().microsecondsSinceEpoch.toString() {
-    _eventSubscription = _events
-        .receiveBroadcastStream()
-        .listen(_onEvent, onError: _onStreamError);
+    _eventSubscription = _events.receiveBroadcastStream().listen(
+      _onEvent,
+      onError: _onStreamError,
+    );
   }
 
   static const _methods = MethodChannel('modi_file_explorer2/video_player');
-  static const _events = EventChannel('modi_file_explorer2/video_player/events');
+  static const _events = EventChannel(
+    'modi_file_explorer2/video_player/events',
+  );
 
   final String _sessionId;
   final StreamController<VideoPlayerState> _states =
@@ -40,19 +44,18 @@ class AndroidVideoPlayerController implements VideoPlayerController {
   Future<void> initialize(
     VideoPlayerItem item, {
     Duration resumePosition = Duration.zero,
+    bool autoPlay = true,
   }) async {
     if (_disposed) throw StateError('The video player is disposed');
-    final result = await _methods.invokeMapMethod<String, Object?>(
-      'create',
-      {
-        'sessionId': _sessionId,
-        'path': item.path,
-        'width': item.knownInformation?.width,
-        'height': item.knownInformation?.height,
-        'rotationDegrees': item.knownInformation?.rotationDegrees ?? 0,
-        'resumePositionMilliseconds': resumePosition.inMilliseconds,
-      },
-    );
+    final result = await _methods.invokeMapMethod<String, Object?>('create', {
+      'sessionId': _sessionId,
+      'path': item.path,
+      'width': item.knownInformation?.width,
+      'height': item.knownInformation?.height,
+      'rotationDegrees': item.knownInformation?.rotationDegrees ?? 0,
+      'resumePositionMilliseconds': resumePosition.inMilliseconds,
+      'autoPlay': autoPlay,
+    });
     final textureId = result?['textureId'];
     if (textureId is! int) {
       throw StateError('The Android video player did not create a texture');
@@ -64,6 +67,7 @@ class AndroidVideoPlayerController implements VideoPlayerController {
   Future<void> setSource(
     VideoPlayerItem item, {
     Duration resumePosition = Duration.zero,
+    bool autoPlay = true,
   }) async {
     if (_disposed) throw StateError('The video player is disposed');
     await _methods.invokeMethod<void>('setSource', {
@@ -73,6 +77,7 @@ class AndroidVideoPlayerController implements VideoPlayerController {
       'height': item.knownInformation?.height,
       'rotationDegrees': item.knownInformation?.rotationDegrees ?? 0,
       'resumePositionMilliseconds': resumePosition.inMilliseconds,
+      'autoPlay': autoPlay,
     });
   }
 
@@ -87,12 +92,58 @@ class AndroidVideoPlayerController implements VideoPlayerController {
       _invoke('seek', {'positionMilliseconds': position.inMilliseconds});
 
   @override
-  Future<void> setSpeed(double speed) =>
-      _invoke('setSpeed', {'speed': speed});
+  Future<void> setSpeed(double speed) => _invoke('setSpeed', {'speed': speed});
 
   @override
   Future<void> setVolume(double volume) =>
       _invoke('setVolume', {'volume': volume});
+
+  @override
+  Future<void> enableBackgroundPlayback({
+    required List<VideoPlayerItem> queue,
+    required int currentIndex,
+    required Duration position,
+    required bool shouldPlay,
+    required bool playNextAutomatically,
+    required bool pauseAtNextStart,
+    required double speed,
+    required double volume,
+  }) => _invoke('enableBackgroundPlayback', {
+    'queue': queue
+        .map((item) => {'path': item.path, 'title': item.name})
+        .toList(growable: false),
+    'currentIndex': currentIndex,
+    'positionMilliseconds': position.inMilliseconds,
+    'shouldPlay': shouldPlay,
+    'playNextAutomatically': playNextAutomatically,
+    'pauseAtNextStart': pauseAtNextStart,
+    'speed': speed,
+    'volume': volume,
+  });
+
+  @override
+  Future<void> disableBackgroundPlayback() =>
+      _invoke('disableBackgroundPlayback');
+
+  @override
+  Future<void> selectSubtitleTrack(String? trackId) =>
+      _invoke('selectSubtitleTrack', {'trackId': trackId});
+
+  @override
+  Future<String> captureCurrentFrame({
+    required String videoName,
+    required Duration position,
+  }) async {
+    final fileName = await _methods.invokeMethod<String>('captureScreenshot', {
+      'sessionId': _sessionId,
+      'videoName': videoName,
+      'positionMilliseconds': position.inMilliseconds,
+    });
+    if (fileName == null || fileName.isEmpty) {
+      throw StateError('The screenshot was not saved');
+    }
+    return fileName;
+  }
 
   @override
   Future<double> getMediaVolume() async =>
@@ -136,7 +187,10 @@ class AndroidVideoPlayerController implements VideoPlayerController {
     }
   }
 
-  Future<void> _invoke(String method, [Map<String, Object?> arguments = const {}]) {
+  Future<void> _invoke(
+    String method, [
+    Map<String, Object?> arguments = const {},
+  ]) {
     if (_disposed) return Future<void>.value();
     return _methods.invokeMethod<void>(method, {
       'sessionId': _sessionId,
@@ -152,12 +206,18 @@ class AndroidVideoPlayerController implements VideoPlayerController {
       isReady: payload['isReady'] as bool?,
       isPlaying: payload['isPlaying'] as bool?,
       isEnded: payload['isEnded'] as bool?,
+      currentPath: payload['currentPath'] as String?,
       position: _duration(payload['positionMilliseconds']),
       duration: _duration(payload['durationMilliseconds']),
       width: payload['width'] as int?,
       height: payload['height'] as int?,
       rotationDegrees: payload['rotationDegrees'] as int?,
       resumedPosition: _duration(payload['resumedPositionMilliseconds']),
+      subtitleTracks: _subtitleTracks(payload['subtitleTracks']),
+      selectedSubtitleTrackId: payload['selectedSubtitleTrackId'] as String?,
+      clearSelectedSubtitleTrack: payload['selectedSubtitleTrackId'] == null,
+      subtitleCueText: payload['subtitleCueText'] as String?,
+      clearSubtitleCueText: payload['subtitleCueText'] == null,
       error: payload['error'] as String?,
       clearError: payload['error'] == null,
     );
@@ -179,4 +239,20 @@ class AndroidVideoPlayerController implements VideoPlayerController {
   Duration _duration(Object? value) => value is int
       ? Duration(milliseconds: value.clamp(0, 1 << 62))
       : Duration.zero;
+
+  List<VideoSubtitleTrack> _subtitleTracks(Object? value) {
+    if (value is! List) return _state.subtitleTracks;
+    return value
+        .whereType<Map>()
+        .map((track) {
+          final language = track['language'] as String?;
+          return VideoSubtitleTrack(
+            id: track['id'] as String,
+            label: track['label'] as String? ?? 'Subtitle',
+            language: language?.isEmpty == true ? null : language,
+            isSelected: track['isSelected'] as bool? ?? false,
+          );
+        })
+        .toList(growable: false);
+  }
 }

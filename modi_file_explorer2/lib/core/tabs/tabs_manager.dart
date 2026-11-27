@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../../domain/entities/storage_device.dart';
+import '../../domain/entities/audio_play_mode.dart';
 import '../../domain/utils/storage_display_name.dart';
 import '../../presentation/home/home_page.dart';
 import '../../presentation/apps/apps_tab.dart';
@@ -18,8 +19,11 @@ import '../../presentation/document_viewer/docx_viewer_tab.dart';
 import '../../presentation/presentation_viewer/pptx_viewer_tab.dart';
 import '../../presentation/archive/archive_manager_page.dart';
 import '../../presentation/video/video_tab.dart';
+import '../../presentation/audio/audio_tab.dart';
 import '../../presentation/audio_player/audio_player_tab.dart';
+import '../../presentation/comparer/comparer_tab.dart';
 import '../../domain/repositories/audio_player_repository.dart';
+import '../../domain/entities/comparer_source.dart';
 
 int _tabInstanceSequence = 0;
 
@@ -78,10 +82,14 @@ class TabEntry {
   bool pdfProgressEnabled = true;
   final VoidCallback? onPdfProgressDeleted;
   final bool isVideoPage;
+  final bool isAudioPage;
   final bool isAudioPlayer;
+  final bool isComparer;
   String? audioPath;
   Set<String> audioExtensions;
   List<String>? audioQueuePaths;
+  AudioPlayMode? audioInitialMode;
+  int audioOpenRequestId = 0;
   String? videoDriveId;
   String videoRelativePath;
   TabEntry({
@@ -125,10 +133,13 @@ class TabEntry {
     this.archivePath,
     this.archiveFolder = '',
     this.isVideoPage = false,
+    this.isAudioPage = false,
     this.isAudioPlayer = false,
+    this.isComparer = false,
     this.audioPath,
     this.audioExtensions = const {},
     this.audioQueuePaths,
+    this.audioInitialMode,
     this.videoDriveId,
     this.videoRelativePath = '',
     this.initialImagePath,
@@ -191,7 +202,10 @@ class TabsManager extends ChangeNotifier {
     if (index >= 0) goTo(index);
   }
 
-  Future<void> openStartupPage(String pageId) async {
+  Future<void> openStartupPage(
+    String pageId, {
+    bool skipIfCoveredByOpenStorageTab = false,
+  }) async {
     if (pageId == 'default' || pageId == 'home') {
       goTo(0);
       return;
@@ -200,14 +214,21 @@ class TabsManager extends ChangeNotifier {
       openVideoTab();
       return;
     }
+    if (pageId == 'audio') {
+      openAudioTab();
+      return;
+    }
     if (pageId == 'apps') {
       openAppsTab();
+      return;
+    }
+    if (pageId == 'comparer') {
+      openComparerTab();
       return;
     }
     final devices = _availableDevices;
     if (pageId == 'images' ||
         pageId == 'documents' ||
-        pageId == 'audio' ||
         pageId == 'archives' ||
         pageId == 'downloads' ||
         pageId == 'internal') {
@@ -217,17 +238,36 @@ class TabsManager extends ChangeNotifier {
       if (internal == null) return;
       if (pageId == 'downloads') {
         final downloadsPath = await _downloadsPath(internal.path);
-        if (downloadsPath != null)
+        if (downloadsPath != null) {
+          if (skipIfCoveredByOpenStorageTab &&
+              _hasStorageTabWithin(downloadsPath)) {
+            return;
+          }
           openStorageTab(downloadsPath, title: 'Downloads');
+        }
       } else if (pageId == 'images') {
+        if (skipIfCoveredByOpenStorageTab &&
+            _hasStorageTabWithin(internal.path)) {
+          return;
+        }
         openStorageTab(internal.path, title: 'Images', imageOnly: true);
       } else if (pageId == 'documents') {
+        if (skipIfCoveredByOpenStorageTab &&
+            _hasStorageTabWithin(internal.path)) {
+          return;
+        }
         openStorageTab(internal.path, title: 'Documents', documentOnly: true);
-      } else if (pageId == 'audio') {
-        openStorageTab(internal.path, title: 'Audio', audioOnly: true);
       } else if (pageId == 'archives') {
+        if (skipIfCoveredByOpenStorageTab &&
+            _hasStorageTabWithin(internal.path)) {
+          return;
+        }
         openStorageTab(internal.path, title: 'Archives', archiveOnly: true);
       } else {
+        if (skipIfCoveredByOpenStorageTab &&
+            _hasStorageTabWithin(internal.path)) {
+          return;
+        }
         openStorageTab(internal.path);
       }
       return;
@@ -235,9 +275,19 @@ class TabsManager extends ChangeNotifier {
     if (pageId.startsWith('drive:')) {
       final driveId = pageId.substring('drive:'.length);
       final drive = devices.where((device) => device.id == driveId).firstOrNull;
-      if (drive != null) openStorageTab(drive.path, title: drive.name);
+      if (drive != null) {
+        if (skipIfCoveredByOpenStorageTab && _hasStorageTabWithin(drive.path)) {
+          return;
+        }
+        openStorageTab(drive.path, title: drive.name);
+      }
     }
   }
+
+  bool _hasStorageTabWithin(String rootPath) => _tabs.any(
+    (tab) =>
+        tab.storagePath != null && _isPathWithin(tab.storagePath!, rootPath),
+  );
 
   Future<String?> _downloadsPath(String rootPath) async {
     try {
@@ -510,6 +560,8 @@ class TabsManager extends ChangeNotifier {
               );
             }
           }
+        } else if (type == 'audio') {
+          tab = _createAudioEntry(sessionId: tabId, isDeferred: true);
         } else {
           failures.add(
             '${title ?? _savedTabLabel(item)}: unsupported tab type.',
@@ -597,6 +649,7 @@ class TabsManager extends ChangeNotifier {
       'archiveManager',
       'apps',
       'video',
+      'audio',
       'audioPlayer',
     };
     if (type is! String || !supportedTypes.contains(type)) {
@@ -935,6 +988,7 @@ class TabsManager extends ChangeNotifier {
     TabEntry? originTab,
   }) {
     late final TabEntry entry;
+    final imageViewerKey = GlobalKey<ImageViewerTabState>();
     entry = TabEntry(
       id: 'imageViewer:$path',
       title: _lastPathSegment(path, fallback: 'Image'),
@@ -950,6 +1004,7 @@ class TabsManager extends ChangeNotifier {
       pageBuilder: () => entry.isDeferred
           ? const _DeferredRestoredTab()
           : ImageViewerTab(
+              key: imageViewerKey,
               initialPath: entry.initialImagePath ?? path,
               initialImagePaths: entry.initialImagePaths,
               currentPath: entry.currentImagePath ?? path,
@@ -964,6 +1019,9 @@ class TabsManager extends ChangeNotifier {
                   handOffImageViewerSwipe(entry, direction),
             ),
       onWillPop: () async {
+        if (imageViewerKey.currentState?.handleWillPop() ?? false) {
+          return true;
+        }
         final index = _tabs.indexOf(entry);
         if (index <= 0) return false;
         closeTabAt(index);
@@ -1128,6 +1186,26 @@ class TabsManager extends ChangeNotifier {
     return entry;
   }
 
+  TabEntry _createAudioEntry({
+    required String sessionId,
+    required bool isDeferred,
+  }) {
+    final key = GlobalKey<AudioTabState>();
+    late final TabEntry entry;
+    entry = TabEntry(
+      id: 'audio',
+      title: 'Audio',
+      sessionId: sessionId,
+      isDeferred: isDeferred,
+      isAudioPage: true,
+      pageBuilder: () => entry.isDeferred
+          ? const _DeferredRestoredTab()
+          : AudioTab(key: key, sessionId: entry.sessionId),
+      onWillPop: () async => key.currentState?.handleWillPop() ?? false,
+    );
+    return entry;
+  }
+
   String _lastPathSegment(String path, {required String fallback}) =>
       storageDisplayName(path: path, fallback: fallback);
 
@@ -1268,106 +1346,115 @@ class TabsManager extends ChangeNotifier {
     _persistDebounce = null;
     if (!_sessionReady || _restoring) return Future<void>.value();
     final selectedTab = _tabs[_selected];
-    final persistedSelectedTab = selectedTab.isAudioPlayer
+    final persistedSelectedTab =
+        selectedTab.isAudioPlayer || selectedTab.isComparer
         ? selectedTab.returnToTab ?? _tabs.first
         : selectedTab;
     final snapshot = <String, Object?>{
       'version': 2,
       'selectedTabId': persistedSelectedTab.sessionId,
-      'items': _tabs.skip(1).where((tab) => !tab.isAudioPlayer).map((tab) {
-        final common = <String, Object?>{
-          'tabId': tab.sessionId,
-          'title': tab.title,
-        };
-        if (tab.id == 'apps') return {'type': 'apps', ...common};
-        if (tab.isVideoPage) {
-          return {
-            'type': 'video',
-            ...common,
-            'driveId': tab.videoDriveId,
-            'relativePath': tab.videoRelativePath,
-          };
-        }
-        if (tab.isImageViewer) {
-          return {
-            'type': 'imageViewer',
-            ...common,
-            ..._fileLocationRecord(
-              tab.currentImagePath ?? tab.id.substring('imageViewer:'.length),
-            ),
-            'originTabId': tab.returnToTab?.sessionId,
-          };
-        }
-        if (tab.isPdfViewer) {
-          return {
-            'type': 'pdfViewer',
-            ...common,
-            ..._fileLocationRecord(tab.pdfPath!),
-            'originTabId': tab.returnToTab?.sessionId,
-          };
-        }
-        if (tab.isCsvViewer) {
-          return {
-            'type': 'csvViewer',
-            ...common,
-            ..._fileLocationRecord(tab.csvPath!),
-            'originTabId': tab.returnToTab?.sessionId,
-          };
-        }
-        if (tab.isXlsxViewer) {
-          return {
-            'type': 'xlsxViewer',
-            ...common,
-            ..._fileLocationRecord(tab.xlsxPath!),
-            'originTabId': tab.returnToTab?.sessionId,
-          };
-        }
-        if (tab.isDocxViewer) {
-          return {
-            'type': 'docxViewer',
-            ...common,
-            ..._fileLocationRecord(tab.docxPath!),
-            'originTabId': tab.returnToTab?.sessionId,
-          };
-        }
-        if (tab.isPptxViewer) {
-          return {
-            'type': 'pptxViewer',
-            ...common,
-            ..._fileLocationRecord(tab.pptxPath!),
-            'originTabId': tab.returnToTab?.sessionId,
-          };
-        }
-        if (tab.isArchiveManager) {
-          return {
-            'type': 'archiveManager',
-            ...common,
-            ..._fileLocationRecord(tab.archivePath!),
-            'archiveFolder': tab.archiveFolder,
-            'originTabId': tab.returnToTab?.sessionId,
-          };
-        }
-        if (tab.id.startsWith('textEditor:')) {
-          return {
-            'type': 'textEditor',
-            ...common,
-            ..._fileLocationRecord(tab.id.substring(11)),
-          };
-        }
-        return {
-          'type': tab.imageOnly
-              ? 'imageStorage'
-              : tab.documentOnly
-              ? 'documentStorage'
-              : tab.audioOnly
-              ? 'audioStorage'
-              : tab.archiveOnly
-              ? 'archiveStorage'
-              : 'storage',
-          ...common,
-          ..._storageLocationRecord(tab),
-        };
-      }).toList(),
+      'items': _tabs
+          .skip(1)
+          .where((tab) => !tab.isAudioPlayer && !tab.isComparer)
+          .map((tab) {
+            final common = <String, Object?>{
+              'tabId': tab.sessionId,
+              'title': tab.title,
+            };
+            if (tab.id == 'apps') return {'type': 'apps', ...common};
+            if (tab.isVideoPage) {
+              return {
+                'type': 'video',
+                ...common,
+                'driveId': tab.videoDriveId,
+                'relativePath': tab.videoRelativePath,
+              };
+            }
+            if (tab.isAudioPage) {
+              return {'type': 'audio', ...common};
+            }
+            if (tab.isImageViewer) {
+              return {
+                'type': 'imageViewer',
+                ...common,
+                ..._fileLocationRecord(
+                  tab.currentImagePath ??
+                      tab.id.substring('imageViewer:'.length),
+                ),
+                'originTabId': tab.returnToTab?.sessionId,
+              };
+            }
+            if (tab.isPdfViewer) {
+              return {
+                'type': 'pdfViewer',
+                ...common,
+                ..._fileLocationRecord(tab.pdfPath!),
+                'originTabId': tab.returnToTab?.sessionId,
+              };
+            }
+            if (tab.isCsvViewer) {
+              return {
+                'type': 'csvViewer',
+                ...common,
+                ..._fileLocationRecord(tab.csvPath!),
+                'originTabId': tab.returnToTab?.sessionId,
+              };
+            }
+            if (tab.isXlsxViewer) {
+              return {
+                'type': 'xlsxViewer',
+                ...common,
+                ..._fileLocationRecord(tab.xlsxPath!),
+                'originTabId': tab.returnToTab?.sessionId,
+              };
+            }
+            if (tab.isDocxViewer) {
+              return {
+                'type': 'docxViewer',
+                ...common,
+                ..._fileLocationRecord(tab.docxPath!),
+                'originTabId': tab.returnToTab?.sessionId,
+              };
+            }
+            if (tab.isPptxViewer) {
+              return {
+                'type': 'pptxViewer',
+                ...common,
+                ..._fileLocationRecord(tab.pptxPath!),
+                'originTabId': tab.returnToTab?.sessionId,
+              };
+            }
+            if (tab.isArchiveManager) {
+              return {
+                'type': 'archiveManager',
+                ...common,
+                ..._fileLocationRecord(tab.archivePath!),
+                'archiveFolder': tab.archiveFolder,
+                'originTabId': tab.returnToTab?.sessionId,
+              };
+            }
+            if (tab.id.startsWith('textEditor:')) {
+              return {
+                'type': 'textEditor',
+                ...common,
+                ..._fileLocationRecord(tab.id.substring(11)),
+              };
+            }
+            return {
+              'type': tab.imageOnly
+                  ? 'imageStorage'
+                  : tab.documentOnly
+                  ? 'documentStorage'
+                  : tab.audioOnly
+                  ? 'audioStorage'
+                  : tab.archiveOnly
+                  ? 'archiveStorage'
+                  : 'storage',
+              ...common,
+              ..._storageLocationRecord(tab),
+            };
+          })
+          .toList(),
     };
     _persistQueue = _persistQueue
         .then((_) async {
@@ -1475,6 +1562,35 @@ class TabsManager extends ChangeNotifier {
     _schedulePageJump(target);
   }
 
+  void openComparerTab({
+    ComparerSource? left,
+    ComparerSource? right,
+    bool autoCompare = false,
+  }) {
+    if (_tabs.length >= maxOpenTabs) {
+      _pendingNotice = 'You can open up to $maxOpenTabs tabs.';
+      notifyListeners();
+      return;
+    }
+    final entry = TabEntry(
+      id: _newTabInstanceId(),
+      title: 'Comparer',
+      isComparer: true,
+      pageBuilder: () => ComparerTab(
+        initialLeft: left,
+        initialRight: right,
+        autoCompare: autoCompare,
+      ),
+    );
+    _tabs.add(entry);
+    final target = _tabs.length - 1;
+    _leaveFullscreenViewer();
+    _selected = target;
+    notifyListeners();
+    _schedulePersistTabs();
+    _schedulePageJump(target);
+  }
+
   void openVideoTab() {
     const id = 'video';
     final existing = _tabs.indexWhere((tab) => tab.id == id);
@@ -1503,6 +1619,29 @@ class TabsManager extends ChangeNotifier {
     _schedulePageJump(target);
   }
 
+  void openAudioTab() {
+    const id = 'audio';
+    final existing = _tabs.indexWhere((tab) => tab.id == id);
+    if (existing != -1) {
+      goTo(existing);
+      return;
+    }
+    if (_tabs.length >= maxOpenTabs) {
+      _pendingNotice = 'You can open up to $maxOpenTabs tabs.';
+      notifyListeners();
+      return;
+    }
+    _tabs.add(
+      _createAudioEntry(sessionId: _newTabInstanceId(), isDeferred: false),
+    );
+    final target = _tabs.length - 1;
+    _leaveFullscreenViewer();
+    _selected = target;
+    notifyListeners();
+    _schedulePersistTabs();
+    _schedulePageJump(target);
+  }
+
   TabEntry? get audioPlayerTab =>
       _tabs.where((tab) => tab.isAudioPlayer).firstOrNull;
 
@@ -1510,6 +1649,7 @@ class TabsManager extends ChangeNotifier {
     String path, {
     required Set<String> extensions,
     List<String>? queuePaths,
+    AudioPlayMode? initialMode,
     required AudioPlayerRepository repository,
   }) {
     final existing = audioPlayerTab;
@@ -1520,6 +1660,8 @@ class TabsManager extends ChangeNotifier {
         ..audioQueuePaths = queuePaths == null
             ? null
             : List.unmodifiable(queuePaths)
+        ..audioInitialMode = initialMode
+        ..audioOpenRequestId = existing.audioOpenRequestId + 1
         ..title = _lastPathSegment(path, fallback: 'Audio');
       goTo(_tabs.indexOf(existing));
       notifyListeners();
@@ -1535,6 +1677,7 @@ class TabsManager extends ChangeNotifier {
       path,
       extensions: extensions,
       queuePaths: queuePaths,
+      initialMode: initialMode,
       repository: repository,
       originTab: originTab,
     );
@@ -1551,6 +1694,7 @@ class TabsManager extends ChangeNotifier {
     String path, {
     required Set<String> extensions,
     List<String>? queuePaths,
+    AudioPlayMode? initialMode,
     required AudioPlayerRepository repository,
     required TabEntry originTab,
   }) {
@@ -1564,6 +1708,7 @@ class TabsManager extends ChangeNotifier {
       audioQueuePaths: queuePaths == null
           ? null
           : List.unmodifiable(queuePaths),
+      audioInitialMode: initialMode,
       returnToTab: originTab,
       onTabClosing: repository.stop,
       onWillPop: () async {
@@ -1573,9 +1718,11 @@ class TabsManager extends ChangeNotifier {
         return true;
       },
       pageBuilder: () => AudioPlayerTab(
+        key: ValueKey(entry.audioOpenRequestId),
         path: entry.audioPath!,
         extensions: entry.audioExtensions,
         queuePaths: entry.audioQueuePaths,
+        initialMode: entry.audioInitialMode,
         onTitleChanged: (title) => updateAudioPlayerTitle(entry, title),
         onBack: () => closeTab(entry),
       ),

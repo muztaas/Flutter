@@ -335,6 +335,8 @@ class ArchiveManagerPageState extends ConsumerState<ArchiveManagerPage>
       context: context,
       anchorKey: _menuKey,
       entries: [
+        if (_selected.length == 2)
+          const PopupMenuItem(value: 'compare', child: Text('Compare')),
         const PopupMenuItem(value: 'extract_all', child: Text('Extract all')),
         if (_selected.isNotEmpty)
           const PopupMenuItem(
@@ -348,7 +350,20 @@ class ArchiveManagerPageState extends ConsumerState<ArchiveManagerPage>
       ],
     );
     if (!mounted || action == null) return;
-    if (action == 'extract_all') {
+    if (action == 'compare') {
+      final selected = _children()
+          .where((entry) => _selected.contains(entry.path))
+          .toList(growable: false);
+      if (selected.length != 2) {
+        _showMessage('One or more selected items are no longer available.');
+      } else if (selected[0].isDirectory != selected[1].isDirectory) {
+        _showMessage('Select two files or two folders.');
+      } else {
+        _showMessage(
+          'Extract the selected archive entries before comparing them.',
+        );
+      }
+    } else if (action == 'extract_all') {
       await _extract();
     } else if (action == 'extract_selected') {
       await _extract(selectedEntries: _selected.toList(growable: false));

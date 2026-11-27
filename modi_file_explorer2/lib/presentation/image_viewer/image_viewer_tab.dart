@@ -29,6 +29,97 @@ import 'image_file_preview.dart';
 
 enum _ImageEditorTool { crop, rotate, adjust }
 
+class _CropHandle extends StatefulWidget {
+  const _CropHandle({
+    super.key,
+    required this.handle,
+    required this.cropRect,
+    required this.size,
+    required this.visualWidth,
+    required this.visualHeight,
+    required this.onChanged,
+  });
+
+  final String handle;
+  final Rect cropRect;
+  final Size size;
+  final double visualWidth;
+  final double visualHeight;
+  final ValueChanged<Rect> onChanged;
+
+  @override
+  State<_CropHandle> createState() => _CropHandleState();
+}
+
+class _CropHandleState extends State<_CropHandle> {
+  late Rect _dragStartRect;
+  Offset? _dragStartPointer;
+
+  @override
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      behavior: HitTestBehavior.translucent,
+      onPanStart: (details) {
+        _dragStartRect = widget.cropRect;
+        _dragStartPointer = details.globalPosition;
+      },
+      onPanUpdate: (details) {
+        final startPointer = _dragStartPointer;
+        if (startPointer == null) return;
+
+        final dx =
+            (details.globalPosition.dx - startPointer.dx) / widget.size.width;
+        final dy =
+            (details.globalPosition.dy - startPointer.dy) / widget.size.height;
+        const minimumSize = 0.06;
+        var left = _dragStartRect.left;
+        var top = _dragStartRect.top;
+        var right = _dragStartRect.right;
+        var bottom = _dragStartRect.bottom;
+        if (widget.handle == 'left' ||
+            widget.handle == 'topLeft' ||
+            widget.handle == 'bottomLeft') {
+          left = (left + dx).clamp(0.0, right - minimumSize);
+        }
+        if (widget.handle == 'right' ||
+            widget.handle == 'topRight' ||
+            widget.handle == 'bottomRight') {
+          right = (right + dx).clamp(left + minimumSize, 1.0);
+        }
+        if (widget.handle == 'top' ||
+            widget.handle == 'topLeft' ||
+            widget.handle == 'topRight') {
+          top = (top + dy).clamp(0.0, bottom - minimumSize);
+        }
+        if (widget.handle == 'bottom' ||
+            widget.handle == 'bottomLeft' ||
+            widget.handle == 'bottomRight') {
+          bottom = (bottom + dy).clamp(top + minimumSize, 1.0);
+        }
+        widget.onChanged(Rect.fromLTRB(left, top, right, bottom));
+      },
+      onPanEnd: (_) => _dragStartPointer = null,
+      onPanCancel: () => _dragStartPointer = null,
+      child: Center(
+        child: SizedBox(
+          width: widget.visualWidth,
+          height: widget.visualHeight,
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              color: Colors.white,
+              border: Border.all(
+                color: Theme.of(context).colorScheme.primary,
+                width: 2,
+              ),
+              borderRadius: BorderRadius.circular(2),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class _CropSelectionOverlay extends StatelessWidget {
   const _CropSelectionOverlay({
     required this.cropRect,
@@ -43,12 +134,33 @@ class _CropSelectionOverlay extends StatelessWidget {
     return LayoutBuilder(
       builder: (context, constraints) {
         final size = Size(constraints.maxWidth, constraints.maxHeight);
-        final handles = <(String, double, double)>[
-          ('topLeft', cropRect.left, cropRect.top),
-          ('topRight', cropRect.right, cropRect.top),
-          ('bottomLeft', cropRect.left, cropRect.bottom),
-          ('bottomRight', cropRect.right, cropRect.bottom),
-        ];
+        final handles =
+            <(String, double, double, double, double, double, double)>[
+              ('topLeft', cropRect.left, cropRect.top, 102, 102, 18, 18),
+              ('top', cropRect.center.dx, cropRect.top, 95.2, 74.8, 28, 6),
+              ('topRight', cropRect.right, cropRect.top, 102, 102, 18, 18),
+              ('right', cropRect.right, cropRect.center.dy, 74.8, 95.2, 6, 28),
+              (
+                'bottomRight',
+                cropRect.right,
+                cropRect.bottom,
+                102,
+                102,
+                18,
+                18,
+              ),
+              (
+                'bottom',
+                cropRect.center.dx,
+                cropRect.bottom,
+                95.2,
+                74.8,
+                28,
+                6,
+              ),
+              ('bottomLeft', cropRect.left, cropRect.bottom, 102, 102, 18, 18),
+              ('left', cropRect.left, cropRect.center.dy, 74.8, 95.2, 6, 28),
+            ];
         return Stack(
           clipBehavior: Clip.none,
           children: [
@@ -57,48 +169,29 @@ class _CropSelectionOverlay extends StatelessWidget {
                 child: CustomPaint(painter: _CropSelectionPainter(cropRect)),
               ),
             ),
-            for (final (handle, x, y) in handles)
+            for (final (
+                  handle,
+                  x,
+                  y,
+                  touchWidth,
+                  touchHeight,
+                  visualWidth,
+                  visualHeight,
+                )
+                in handles)
               Positioned(
-                left: (x * size.width - 18)
-                    .clamp(0.0, size.width - 36)
-                    .toDouble(),
-                top: (y * size.height - 18)
-                    .clamp(0.0, size.height - 36)
-                    .toDouble(),
-                width: 36,
-                height: 36,
-                child: GestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  onPanUpdate: (details) {
-                    final dx = details.delta.dx / size.width;
-                    final dy = details.delta.dy / size.height;
-                    const minimumSize = 0.06;
-                    var left = cropRect.left;
-                    var top = cropRect.top;
-                    var right = cropRect.right;
-                    var bottom = cropRect.bottom;
-                    if (handle.contains('Left')) {
-                      left = (left + dx).clamp(0.0, right - minimumSize);
-                    } else {
-                      right = (right + dx).clamp(left + minimumSize, 1.0);
-                    }
-                    if (handle.startsWith('top')) {
-                      top = (top + dy).clamp(0.0, bottom - minimumSize);
-                    } else {
-                      bottom = (bottom + dy).clamp(top + minimumSize, 1.0);
-                    }
-                    onChanged(Rect.fromLTRB(left, top, right, bottom));
-                  },
-                  child: DecoratedBox(
-                    decoration: BoxDecoration(
-                      color: Colors.white,
-                      border: Border.all(
-                        color: Theme.of(context).colorScheme.primary,
-                        width: 2,
-                      ),
-                      shape: BoxShape.circle,
-                    ),
-                  ),
+                left: x * size.width - touchWidth / 2,
+                top: y * size.height - touchHeight / 2,
+                width: touchWidth,
+                height: touchHeight,
+                child: _CropHandle(
+                  key: ValueKey(handle),
+                  handle: handle,
+                  cropRect: cropRect,
+                  size: size,
+                  visualWidth: visualWidth,
+                  visualHeight: visualHeight,
+                  onChanged: onChanged,
                 ),
               ),
           ],
@@ -178,10 +271,12 @@ class ImageViewerTab extends ConsumerStatefulWidget {
   final ValueChanged<int> onBoundaryHandoff;
 
   @override
-  ConsumerState<ImageViewerTab> createState() => _ImageViewerTabState();
+  ConsumerState<ImageViewerTab> createState() => ImageViewerTabState();
 }
 
-class _ImageViewerTabState extends ConsumerState<ImageViewerTab> {
+class ImageViewerTabState extends ConsumerState<ImageViewerTab> {
+  final Object _cropInteractionToken = Object();
+  final Object _imageEditorToken = Object();
   final Map<String, TransformationController> _transformations = {};
   TransformationController? _activeTransformation;
   final PageController _pageController = PageController();
@@ -204,6 +299,42 @@ class _ImageViewerTabState extends ConsumerState<ImageViewerTab> {
   _ImageEditorTool _editorTool = _ImageEditorTool.crop;
   Size? _currentImageSize;
 
+  void _setCropInteractionActive(bool active) {
+    final activeEditors = ref.read(activeImageCropEditorsProvider);
+    if (active == activeEditors.contains(_cropInteractionToken)) return;
+    final updatedEditors = {...activeEditors};
+    if (active) {
+      updatedEditors.add(_cropInteractionToken);
+    } else {
+      updatedEditors.remove(_cropInteractionToken);
+    }
+    ref.read(activeImageCropEditorsProvider.notifier).state = updatedEditors;
+  }
+
+  void _setImageEditorActive(bool active) {
+    final activeEditors = ref.read(activeImageEditorsProvider);
+    if (active == activeEditors.contains(_imageEditorToken)) return;
+    final updatedEditors = {...activeEditors};
+    if (active) {
+      updatedEditors.add(_imageEditorToken);
+    } else {
+      updatedEditors.remove(_imageEditorToken);
+    }
+    ref.read(activeImageEditorsProvider.notifier).state = updatedEditors;
+  }
+
+  bool handleWillPop() {
+    if (_editorOpen) {
+      _closeImageEditor();
+      return true;
+    }
+    if (_isZoomed) {
+      _activeTransformation?.value = Matrix4.identity();
+      return true;
+    }
+    return false;
+  }
+
   void _closeImageEditor({bool afterSave = false}) {
     if (!mounted || (_isSavingEditedImage && !afterSave)) return;
     setState(() {
@@ -211,6 +342,8 @@ class _ImageViewerTabState extends ConsumerState<ImageViewerTab> {
       _isSavingEditedImage = false;
       _resetImageEditorValues();
     });
+    _setCropInteractionActive(false);
+    _setImageEditorActive(false);
   }
 
   void _resetImageEditorValues() {
@@ -285,11 +418,16 @@ class _ImageViewerTabState extends ConsumerState<ImageViewerTab> {
   }
 
   void _openImageEditor() {
+    _activeTransformation?.value = Matrix4.identity();
+    _isZoomed = false;
+    widget.onZoomChanged(false);
     setState(() {
       _resetImageEditorValues();
       _currentImageSize = null;
       _editorOpen = true;
     });
+    _setImageEditorActive(true);
+    _setCropInteractionActive(true);
     unawaited(_loadCurrentImageSize(_currentImagePath));
   }
 
@@ -572,6 +710,8 @@ class _ImageViewerTabState extends ConsumerState<ImageViewerTab> {
 
   @override
   void dispose() {
+    _setCropInteractionActive(false);
+    _setImageEditorActive(false);
     _loadGeneration++;
     for (final controller in _transformations.values) {
       controller.removeListener(_notifyZoomChanged);
@@ -874,7 +1014,10 @@ class _ImageViewerTabState extends ConsumerState<ImageViewerTab> {
                     tooltip: 'Reset edits',
                     onPressed: _isSavingEditedImage
                         ? null
-                        : () => setState(_resetImageEditorValues),
+                        : () {
+                            setState(_resetImageEditorValues);
+                            _setCropInteractionActive(true);
+                          },
                     icon: const Icon(Icons.restart_alt),
                   ),
                 ],
@@ -898,8 +1041,12 @@ class _ImageViewerTabState extends ConsumerState<ImageViewerTab> {
                   ),
                 ],
                 selected: {_editorTool},
-                onSelectionChanged: (selection) =>
-                    setState(() => _editorTool = selection.first),
+                onSelectionChanged: (selection) {
+                  setState(() => _editorTool = selection.first);
+                  _setCropInteractionActive(
+                    selection.first == _ImageEditorTool.crop,
+                  );
+                },
               ),
               const SizedBox(height: 4),
               if (_editorTool == _ImageEditorTool.crop)
@@ -908,7 +1055,7 @@ class _ImageViewerTabState extends ConsumerState<ImageViewerTab> {
                     const Icon(Icons.open_with, size: 18),
                     const SizedBox(width: 8),
                     const Expanded(
-                      child: Text('Drag the corners on the image to crop'),
+                      child: Text('Drag the crop handles on the image'),
                     ),
                     TextButton(
                       onPressed: () => setState(
@@ -1050,11 +1197,7 @@ class _ImageViewerTabState extends ConsumerState<ImageViewerTab> {
     return PopScope(
       canPop: !_isZoomed && !_editorOpen,
       onPopInvokedWithResult: (didPop, result) {
-        if (!didPop && _editorOpen) {
-          _closeImageEditor();
-        } else if (!didPop && _isZoomed) {
-          _activeTransformation?.value = Matrix4.identity();
-        }
+        if (!didPop) handleWillPop();
       },
       child: ColoredBox(
         color: Theme.of(context).colorScheme.surface,
@@ -1115,6 +1258,8 @@ class _ImageViewerTabState extends ConsumerState<ImageViewerTab> {
                                         path: path,
                                         fit: BoxFit.contain,
                                         decodeWidth: decodeWidth,
+                                        loadFullResolution:
+                                            index == _currentIndex && _isZoomed,
                                         loadingBuilder: (_) => const Center(
                                           child: CircularProgressIndicator(),
                                         ),
@@ -1178,7 +1323,7 @@ class _ImageViewerTabState extends ConsumerState<ImageViewerTab> {
                                         panEnabled:
                                             !editingCurrentImage && _isZoomed,
                                         minScale: 1,
-                                        maxScale: 6,
+                                        maxScale: 8,
                                         boundaryMargin: const EdgeInsets.all(
                                           80,
                                         ),
@@ -1187,61 +1332,76 @@ class _ImageViewerTabState extends ConsumerState<ImageViewerTab> {
                                           height: constraints.maxHeight,
                                           child: editingCurrentImage
                                               ? Center(
-                                                  child: AspectRatio(
-                                                    aspectRatio:
-                                                        rotatedAspectRatio,
-                                                    child: LayoutBuilder(
-                                                      builder: (context, imageConstraints) {
-                                                        final rotatedWidth =
-                                                            sourceAspectRatio *
-                                                                cosine +
-                                                            sine;
-                                                        final rotatedHeight =
-                                                            cosine +
-                                                            sourceAspectRatio *
-                                                                sine;
-                                                        final scale = math.min(
-                                                          imageConstraints
-                                                                  .maxWidth /
-                                                              rotatedWidth,
-                                                          imageConstraints
-                                                                  .maxHeight /
-                                                              rotatedHeight,
-                                                        );
-                                                        return Stack(
-                                                          fit: StackFit.expand,
-                                                          clipBehavior:
-                                                              Clip.none,
-                                                          children: [
-                                                            Center(
-                                                              child: Transform.rotate(
-                                                                angle:
-                                                                    rotationRadians,
-                                                                child: SizedBox(
-                                                                  width:
-                                                                      sourceAspectRatio *
-                                                                      scale,
-                                                                  height: scale,
-                                                                  child:
-                                                                      shownImage,
-                                                                ),
-                                                              ),
-                                                            ),
-                                                            if (_editorTool ==
-                                                                _ImageEditorTool
-                                                                    .crop)
-                                                              _CropSelectionOverlay(
-                                                                cropRect:
-                                                                    _cropRect,
-                                                                onChanged: (value) =>
-                                                                    setState(() {
-                                                                      _cropRect =
-                                                                          value;
-                                                                    }),
-                                                              ),
-                                                          ],
-                                                        );
-                                                      },
+                                                  child: Padding(
+                                                    padding:
+                                                        const EdgeInsets.all(
+                                                          32,
+                                                        ),
+                                                    child: AspectRatio(
+                                                      aspectRatio:
+                                                          rotatedAspectRatio,
+                                                      child: LayoutBuilder(
+                                                        builder:
+                                                            (
+                                                              context,
+                                                              imageConstraints,
+                                                            ) {
+                                                              final rotatedWidth =
+                                                                  sourceAspectRatio *
+                                                                      cosine +
+                                                                  sine;
+                                                              final rotatedHeight =
+                                                                  cosine +
+                                                                  sourceAspectRatio *
+                                                                      sine;
+                                                              final scale = math.min(
+                                                                imageConstraints
+                                                                        .maxWidth /
+                                                                    rotatedWidth,
+                                                                imageConstraints
+                                                                        .maxHeight /
+                                                                    rotatedHeight,
+                                                              );
+                                                              return Stack(
+                                                                fit: StackFit
+                                                                    .expand,
+                                                                clipBehavior:
+                                                                    Clip.none,
+                                                                children: [
+                                                                  Center(
+                                                                    child: Transform.rotate(
+                                                                      angle:
+                                                                          rotationRadians,
+                                                                      child: SizedBox(
+                                                                        width:
+                                                                            sourceAspectRatio *
+                                                                            scale,
+                                                                        height:
+                                                                            scale,
+                                                                        child:
+                                                                            shownImage,
+                                                                      ),
+                                                                    ),
+                                                                  ),
+                                                                  if (_editorTool ==
+                                                                      _ImageEditorTool
+                                                                          .crop)
+                                                                    _CropSelectionOverlay(
+                                                                      cropRect:
+                                                                          _cropRect,
+                                                                      onChanged:
+                                                                          (
+                                                                            value,
+                                                                          ) => setState(
+                                                                            () {
+                                                                              _cropRect = value;
+                                                                            },
+                                                                          ),
+                                                                    ),
+                                                                ],
+                                                              );
+                                                            },
+                                                      ),
                                                     ),
                                                   ),
                                                 )

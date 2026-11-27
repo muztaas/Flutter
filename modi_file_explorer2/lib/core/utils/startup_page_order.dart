@@ -5,10 +5,9 @@ List<(String, String)> startupPageChoices(
   List<StorageDevice> devices, {
   bool includeDefaultAndHome = true,
 }) {
-  final externalDevices = devices
-      .where((device) => device.id != 'internal')
-      .toList()
-    ..sort((left, right) => compareStorageNames(left.name, right.name));
+  final externalDevices =
+      devices.where((device) => device.id != 'internal').toList()
+        ..sort((left, right) => compareStorageNames(left.name, right.name));
   const cardPages = <(String, String)>[
     ('apps', 'Apps'),
     ('archives', 'Archives'),
@@ -17,13 +16,13 @@ List<(String, String)> startupPageChoices(
     ('downloads', 'Downloads'),
     ('images', 'Images'),
     ('video', 'Videos'),
+    ('comparer', 'Comparer'),
   ];
   return [
     if (includeDefaultAndHome) ('default', 'Default'),
     if (includeDefaultAndHome) ('home', 'Home'),
     ('internal', 'Internal Storage'),
-    for (final device in externalDevices)
-      ('drive:${device.id}', device.name),
+    for (final device in externalDevices) ('drive:${device.id}', device.name),
     ...cardPages,
   ];
 }
@@ -36,7 +35,9 @@ List<String> orderStartupPages(
     devices,
     includeDefaultAndHome: false,
   ).map((choice) => choice.$1).toList();
-  final rank = {for (var index = 0; index < order.length; index++) order[index]: index};
+  final rank = {
+    for (var index = 0; index < order.length; index++) order[index]: index,
+  };
   final pages = pageIds.toSet().toList();
   pages.sort((left, right) {
     final leftRank = rank[left];

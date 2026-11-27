@@ -15,6 +15,26 @@ import '../common/open_docx_file.dart';
 Color _officeColor(int value) =>
     Color(value <= 0xFFFFFF ? 0xFF000000 | value : value & 0xFFFFFFFF);
 
+TextStyle _docxTableRunStyle(BuildContext context, DocxTextRun run) {
+  final baseStyle = Theme.of(context).textTheme.bodyMedium ?? const TextStyle();
+  return baseStyle.copyWith(
+    fontWeight: run.bold ? FontWeight.bold : null,
+    fontStyle: run.italic ? FontStyle.italic : null,
+    decoration: run.underline || run.strikethrough
+        ? TextDecoration.combine([
+            if (run.underline) TextDecoration.underline,
+            if (run.strikethrough) TextDecoration.lineThrough,
+          ])
+        : null,
+    fontFamily: run.fontFamily,
+    fontSize: run.fontSize == null ? baseStyle.fontSize : run.fontSize! * 4 / 3,
+    color: run.color == null ? baseStyle.color : _officeColor(run.color!),
+    backgroundColor: run.highlight == null
+        ? baseStyle.backgroundColor
+        : _officeColor(run.highlight!),
+  );
+}
+
 class DocxViewerTab extends ConsumerStatefulWidget {
   const DocxViewerTab({
     super.key,
@@ -860,345 +880,12 @@ class _DocxViewerTabState extends ConsumerState<DocxViewerTab>
                                       key: ValueKey(_generation),
                                       addAutomaticKeepAlives: false,
                                       itemCount: _blocks.length,
-                                      itemBuilder: (context, index) {
-                                        final block = _blocks[index];
-                                        if (block.type == 'paragraph') {
-                                          final headingLevel =
-                                              block.headingLevel ??
-                                              _headingLevel(block.styleName);
-                                          final baseStyle = headingLevel == null
-                                              ? Theme.of(
-                                                  context,
-                                                ).textTheme.bodyMedium
-                                              : switch (headingLevel) {
-                                                  1 => Theme.of(
-                                                    context,
-                                                  ).textTheme.headlineSmall,
-                                                  2 => Theme.of(
-                                                    context,
-                                                  ).textTheme.titleLarge,
-                                                  3 => Theme.of(
-                                                    context,
-                                                  ).textTheme.titleMedium,
-                                                  _ => Theme.of(
-                                                    context,
-                                                  ).textTheme.titleSmall,
-                                                };
-                                          final paragraphStyle = baseStyle
-                                              ?.copyWith(
-                                                fontWeight: block.styleBold
-                                                    ? FontWeight.bold
-                                                    : null,
-                                                fontStyle: block.styleItalic
-                                                    ? FontStyle.italic
-                                                    : null,
-                                                height:
-                                                    block.paragraphLineHeight,
-                                                decoration:
-                                                    TextDecoration.combine([
-                                                      if (block.styleUnderline)
-                                                        TextDecoration
-                                                            .underline,
-                                                      if (block
-                                                          .styleStrikethrough)
-                                                        TextDecoration
-                                                            .lineThrough,
-                                                    ]),
-                                                fontFamily:
-                                                    block.styleFontFamily,
-                                                fontSize:
-                                                    block.styleFontSize == null
-                                                    ? null
-                                                    : block.styleFontSize! *
-                                                          4 /
-                                                          3,
-                                                color: block.styleColor == null
-                                                    ? null
-                                                    : Color(
-                                                        0xff000000 |
-                                                            block.styleColor!,
-                                                      ),
-                                                backgroundColor:
-                                                    block.styleHighlight == null
-                                                    ? null
-                                                    : Color(
-                                                        0xff000000 |
-                                                            block
-                                                                .styleHighlight!,
-                                                      ),
-                                              );
-                                          final direction = block.isRightToLeft
-                                              ? TextDirection.rtl
-                                              : Directionality.of(context);
-                                          final inheritedStyle =
-                                              paragraphStyle ??
-                                              const TextStyle();
-                                          final paragraph = DecoratedBox(
-                                            decoration: BoxDecoration(
-                                              color:
-                                                  block.paragraphBackground ==
-                                                      null
-                                                  ? null
-                                                  : Color(
-                                                      0xff000000 |
-                                                          block
-                                                              .paragraphBackground!,
-                                                    ),
-                                              border:
-                                                  block.paragraphBottomBorderColor ==
-                                                      null
-                                                  ? null
-                                                  : Border(
-                                                      bottom: BorderSide(
-                                                        color: Color(
-                                                          0xff000000 |
-                                                              block
-                                                                  .paragraphBottomBorderColor!,
-                                                        ),
-                                                        width:
-                                                            block
-                                                                .paragraphBottomBorderWidth ??
-                                                            0.5,
-                                                      ),
-                                                    ),
-                                            ),
-                                            child: Padding(
-                                              padding: EdgeInsetsDirectional.fromSTEB(
-                                                12 +
-                                                    (block.paragraphIndentLeft ??
-                                                        0) +
-                                                    (block.listMarker == null
-                                                        ? 0
-                                                        : block.listLevel * 18),
-                                                (block.paragraphSpaceBefore ??
-                                                        (headingLevel == null
-                                                            ? 3
-                                                            : 12))
-                                                    .toDouble(),
-                                                12 +
-                                                    (block.paragraphIndentRight ??
-                                                        0),
-                                                (block.paragraphSpaceAfter ??
-                                                        (headingLevel == null
-                                                            ? 5
-                                                            : 7))
-                                                    .toDouble(),
-                                              ),
-                                              child: Wrap(
-                                                textDirection: direction,
-                                                alignment: switch (block
-                                                    .alignment) {
-                                                  'center' =>
-                                                    WrapAlignment.center,
-                                                  'right' => WrapAlignment.end,
-                                                  'both' || 'distribute' =>
-                                                    WrapAlignment.spaceBetween,
-                                                  _ => WrapAlignment.start,
-                                                },
-                                                children: [
-                                                  if (block.listMarker != null)
-                                                    Text(
-                                                      '${block.listMarker} ',
-                                                      textDirection: direction,
-                                                      style: paragraphStyle,
-                                                    ),
-                                                  if ((block.paragraphFirstLineIndent ??
-                                                          0) >
-                                                      0)
-                                                    Text(
-                                                      List.filled(
-                                                        ((block.paragraphFirstLineIndent ??
-                                                                    0) /
-                                                                8)
-                                                            .round()
-                                                            .clamp(1, 45),
-                                                        ' ',
-                                                      ).join(),
-                                                    ),
-                                                  for (final run in block.runs)
-                                                    if (run.imagePath != null &&
-                                                        session != null)
-                                                      _DocxImage(
-                                                        session: session,
-                                                        path: run.imagePath!,
-                                                        width: run.imageWidth,
-                                                        height: run.imageHeight,
-                                                        cropLeft:
-                                                            run.imageCropLeft,
-                                                        cropTop:
-                                                            run.imageCropTop,
-                                                        cropRight:
-                                                            run.imageCropRight,
-                                                        cropBottom:
-                                                            run.imageCropBottom,
-                                                        inline: true,
-                                                      )
-                                                    else
-                                                      Builder(
-                                                        builder: (context) {
-                                                          final style = inheritedStyle.copyWith(
-                                                            fontWeight: run.bold
-                                                                ? FontWeight
-                                                                      .bold
-                                                                : inheritedStyle
-                                                                      .fontWeight,
-                                                            fontStyle:
-                                                                run.italic
-                                                                ? FontStyle
-                                                                      .italic
-                                                                : inheritedStyle
-                                                                      .fontStyle,
-                                                            decoration:
-                                                                run.underline ||
-                                                                    run.strikethrough
-                                                                ? TextDecoration.combine([
-                                                                    if (run
-                                                                        .underline)
-                                                                      TextDecoration
-                                                                          .underline,
-                                                                    if (run
-                                                                        .strikethrough)
-                                                                      TextDecoration
-                                                                          .lineThrough,
-                                                                  ])
-                                                                : inheritedStyle
-                                                                      .decoration,
-                                                            fontSize:
-                                                                run.fontSize ==
-                                                                    null
-                                                                ? inheritedStyle
-                                                                      .fontSize
-                                                                : run.fontSize! *
-                                                                      4 /
-                                                                      3,
-                                                            color:
-                                                                run.color ==
-                                                                    null
-                                                                ? inheritedStyle
-                                                                      .color
-                                                                : Color(
-                                                                    0xff000000 |
-                                                                        run.color!,
-                                                                  ),
-                                                            fontFamily:
-                                                                run.fontFamily ??
-                                                                inheritedStyle
-                                                                    .fontFamily,
-                                                            backgroundColor:
-                                                                run.highlight ==
-                                                                    null
-                                                                ? inheritedStyle
-                                                                      .backgroundColor
-                                                                : Color(
-                                                                    0xff000000 |
-                                                                        run.highlight!,
-                                                                  ),
-                                                          );
-                                                          final text = Text(
-                                                            run.text,
-                                                            textDirection:
-                                                                direction,
-                                                            style: style,
-                                                          );
-                                                          final hyperlink =
-                                                              run.hyperlink;
-                                                          return hyperlink ==
-                                                                  null
-                                                              ? text
-                                                              : GestureDetector(
-                                                                  behavior:
-                                                                      HitTestBehavior
-                                                                          .opaque,
-                                                                  onTap: () => unawaited(
-                                                                    _confirmAndOpenDocxLink(
-                                                                      context,
-                                                                      session,
-                                                                      hyperlink,
-                                                                    ),
-                                                                  ),
-                                                                  child: text,
-                                                                );
-                                                        },
-                                                      ),
-                                                ],
-                                              ),
-                                            ),
-                                          );
-                                          final background =
-                                              block.floatingBackground;
-                                          if (background == null)
-                                            return paragraph;
-                                          final maxRight = _blocks.fold<double>(
-                                            0,
-                                            (maximum, item) {
-                                              final right =
-                                                  (item.floatingLeft ?? 0) +
-                                                  (item.floatingWidth ?? 0);
-                                              return right > maximum
-                                                  ? right
-                                                  : maximum;
-                                            },
-                                          );
-                                          return LayoutBuilder(
-                                            builder: (context, constraints) {
-                                              final pageWidth = maxRight > 0
-                                                  ? maxRight
-                                                  : constraints.maxWidth;
-                                              final availableWidth =
-                                                  constraints.maxWidth;
-                                              final left =
-                                                  ((block.floatingLeft ?? 0) /
-                                                          pageWidth *
-                                                          availableWidth)
-                                                      .clamp(
-                                                        0,
-                                                        availableWidth * 0.6,
-                                                      )
-                                                      .toDouble();
-                                              final width =
-                                                  ((block.floatingWidth ??
-                                                              pageWidth) /
-                                                          pageWidth *
-                                                          availableWidth)
-                                                      .clamp(
-                                                        0,
-                                                        availableWidth - left,
-                                                      )
-                                                      .toDouble();
-                                              return Padding(
-                                                padding: EdgeInsets.only(
-                                                  left: left,
-                                                ),
-                                                child: Container(
-                                                  width: width,
-                                                  color: Color(
-                                                    0xff000000 | background,
-                                                  ),
-                                                  child: paragraph,
-                                                ),
-                                              );
-                                            },
-                                          );
-                                        }
-                                        if (block.type == 'tableRow') {
-                                          return _DocxTableRow(
-                                            block: block,
-                                            session: session,
-                                            scrollOffsets: _tableScrollOffsets,
-                                            onScroll: _scrollTable,
-                                            onOpenLink: (context, hyperlink) =>
-                                                _confirmAndOpenDocxLink(
-                                                  context,
-                                                  session,
-                                                  hyperlink,
-                                                ),
-                                          );
-                                        }
-                                        return _DocxBlockView(
-                                          block: block,
-                                          session: session,
-                                        );
-                                      },
+                                      itemBuilder: (context, index) =>
+                                          _buildBlock(
+                                            context,
+                                            _blocks[index],
+                                            session,
+                                          ),
                                     ),
                             ),
                           ),
@@ -1528,70 +1215,48 @@ class _DocxTableRow extends StatelessWidget {
                   for (final paragraph in _splitDocxTableCellParagraphs(
                     cells[index],
                   ))
-                    Wrap(
-                      textDirection: Directionality.of(context),
-                      children: [
-                        for (final run in paragraph)
-                          if (run.imagePath != null && session != null)
-                            _DocxImage(
-                              session: session!,
-                              path: run.imagePath!,
-                              width: run.imageWidth,
-                              height: run.imageHeight,
-                              cropLeft: run.imageCropLeft,
-                              cropTop: run.imageCropTop,
-                              cropRight: run.imageCropRight,
-                              cropBottom: run.imageCropBottom,
-                              inline: true,
-                            )
-                          else
-                            Builder(
-                              builder: (context) {
-                                final baseStyle = Theme.of(
-                                  context,
-                                ).textTheme.bodyMedium;
-                                final text = Text(
-                                  run.text,
-                                  style: baseStyle?.copyWith(
-                                    fontWeight: run.bold
-                                        ? FontWeight.bold
-                                        : null,
-                                    fontStyle: run.italic
-                                        ? FontStyle.italic
-                                        : null,
-                                    decoration:
-                                        run.underline || run.strikethrough
-                                        ? TextDecoration.combine([
-                                            if (run.underline)
-                                              TextDecoration.underline,
-                                            if (run.strikethrough)
-                                              TextDecoration.lineThrough,
-                                          ])
-                                        : null,
-                                    fontFamily: run.fontFamily,
-                                    fontSize: run.fontSize == null
-                                        ? baseStyle.fontSize
-                                        : run.fontSize! * 4 / 3,
-                                    color: run.color == null
-                                        ? baseStyle.color
-                                        : _officeColor(run.color!),
-                                    backgroundColor: run.highlight == null
-                                        ? baseStyle.backgroundColor
-                                        : _officeColor(run.highlight!),
+                    Text.rich(
+                      TextSpan(
+                        children: [
+                          for (final run in paragraph)
+                            if (run.imagePath != null && session != null)
+                              WidgetSpan(
+                                alignment: PlaceholderAlignment.middle,
+                                child: _DocxImage(
+                                  session: session!,
+                                  path: run.imagePath!,
+                                  width: run.imageWidth,
+                                  height: run.imageHeight,
+                                  cropLeft: run.imageCropLeft,
+                                  cropTop: run.imageCropTop,
+                                  cropRight: run.imageCropRight,
+                                  cropBottom: run.imageCropBottom,
+                                  inline: true,
+                                ),
+                              )
+                            else if (run.hyperlink != null)
+                              WidgetSpan(
+                                alignment: PlaceholderAlignment.baseline,
+                                baseline: TextBaseline.alphabetic,
+                                child: GestureDetector(
+                                  behavior: HitTestBehavior.opaque,
+                                  onTap: () => unawaited(
+                                    onOpenLink(context, run.hyperlink),
                                   ),
-                                );
-                                return run.hyperlink == null
-                                    ? text
-                                    : GestureDetector(
-                                        behavior: HitTestBehavior.opaque,
-                                        onTap: () => unawaited(
-                                          onOpenLink(context, run.hyperlink),
-                                        ),
-                                        child: text,
-                                      );
-                              },
-                            ),
-                      ],
+                                  child: Text(
+                                    run.text,
+                                    style: _docxTableRunStyle(context, run),
+                                  ),
+                                ),
+                              )
+                            else
+                              TextSpan(
+                                text: run.text,
+                                style: _docxTableRunStyle(context, run),
+                              ),
+                        ],
+                      ),
+                      textDirection: Directionality.of(context),
                     ),
               ],
             ),

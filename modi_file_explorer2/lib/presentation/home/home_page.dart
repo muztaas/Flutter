@@ -9,6 +9,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:permission_handler/permission_handler.dart';
 import '../../core/providers/default_file_apps_provider.dart';
+import '../../core/providers/comparer_providers.dart';
 import '../../core/providers/device_power_provider.dart';
 import '../../core/filesystem/file_change_notifier.dart';
 import '../../core/filesystem/filesystem_cache.dart';
@@ -19,6 +20,7 @@ import '../../core/providers/open_with_providers.dart';
 import '../../core/providers/settings_provider.dart';
 import '../../core/providers/quick_access_provider.dart';
 import '../../core/providers/storage_providers.dart';
+import '../../core/providers/video_providers.dart';
 import '../../core/tabs/tabs_manager.dart';
 import '../../core/utils/format_bytes.dart';
 import '../../core/utils/font_scaled_spacing.dart';
@@ -290,6 +292,7 @@ class _HomePageState extends ConsumerState<HomePage>
   @override
   void initState() {
     super.initState();
+    ref.read(videoPlaylistRepositoryProvider);
     WidgetsBinding.instance.addObserver(this);
     _isHomeVisible = _tabs.selectedIndex == 0;
     _tabs.addListener(_onTabsChanged);
@@ -1580,11 +1583,17 @@ class _CategoryCardsState extends ConsumerState<_CategoryCards> {
       'icon': Icons.folder_zip_outlined,
       'color': FileTypeColor.archive,
     },
+    {
+      'name': 'Comparer',
+      'icon': Icons.compare_arrows,
+      'color': FileTypeColor.comparer,
+    },
     {'name': 'Apps', 'icon': Icons.apps, 'color': FileTypeColor.apps},
   ];
 
   @override
   Widget build(BuildContext context) {
+    final recentComparisons = ref.watch(comparerRecentComparisonsProvider);
     return LayoutBuilder(
       builder: (context, constraints) {
         final cardHeight = math
@@ -1616,6 +1625,14 @@ class _CategoryCardsState extends ConsumerState<_CategoryCards> {
                     }
                     if (c['name'] == 'Videos') {
                       TabsManager.instance.openVideoTab();
+                      return;
+                    }
+                    if (c['name'] == 'Audio') {
+                      TabsManager.instance.openAudioTab();
+                      return;
+                    }
+                    if (c['name'] == 'Comparer') {
+                      TabsManager.instance.openComparerTab();
                       return;
                     }
                     // Resolve a sensible base path (prefer internal storage, then external, then app docs)
@@ -1673,6 +1690,10 @@ class _CategoryCardsState extends ConsumerState<_CategoryCards> {
                     final target =
                         downloadsDirectory?.path ??
                         (folder.isEmpty ? base : '$base/$folder');
+                    if (name.contains('audio')) {
+                      TabsManager.instance.openAudioTab();
+                      return;
+                    }
                     TabsManager.instance.openStorageTab(
                       target,
                       title: name.contains('image')
@@ -1723,12 +1744,27 @@ class _CategoryCardsState extends ConsumerState<_CategoryCards> {
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                               ),
-                              _CategorySize(
-                                category: c['name'] as String,
-                                size: widget.categorySizes[c['name'] as String],
-                                loading: widget.scanLoading,
-                                showStaleValue: widget.showStaleValues,
-                              ),
+                              c['name'] == 'Comparer'
+                                  ? Text(
+                                      (recentComparisons.asData?.value.length ??
+                                                  0) >
+                                              0
+                                          ? '${recentComparisons.asData!.value.length} recent'
+                                          : 'Files & folders',
+                                      style: Theme.of(
+                                        context,
+                                      ).textTheme.bodySmall,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                    )
+                                  : _CategorySize(
+                                      category: c['name'] as String,
+                                      size: widget
+                                          .categorySizes[c['name'] as String],
+                                      loading: widget.scanLoading,
+                                      showStaleValue:
+                                          widget.showStaleValues,
+                                    ),
                             ],
                           ),
                         ),

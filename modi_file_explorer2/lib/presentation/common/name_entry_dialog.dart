@@ -5,6 +5,9 @@ Future<String?> showNameEntryDialog(
   required String title,
   String extensionNote = '',
   String initialName = '',
+  String? fieldLabel,
+  String? actionLabel,
+  TextCapitalization textCapitalization = TextCapitalization.none,
 }) => showDialog<String>(
   context: context,
   barrierDismissible: false,
@@ -12,6 +15,9 @@ Future<String?> showNameEntryDialog(
     title: title,
     extensionNote: extensionNote,
     initialName: initialName,
+    fieldLabel: fieldLabel,
+    actionLabel: actionLabel,
+    textCapitalization: textCapitalization,
   ),
 );
 
@@ -20,11 +26,17 @@ class _NameEntryDialog extends StatefulWidget {
     required this.title,
     required this.extensionNote,
     required this.initialName,
+    required this.fieldLabel,
+    required this.actionLabel,
+    required this.textCapitalization,
   });
 
   final String title;
   final String extensionNote;
   final String initialName;
+  final String? fieldLabel;
+  final String? actionLabel;
+  final TextCapitalization textCapitalization;
 
   @override
   State<_NameEntryDialog> createState() => _NameEntryDialogState();
@@ -85,8 +97,8 @@ class _NameEntryDialogState extends State<_NameEntryDialog> {
         if (!didPop && keyboardVisible) _focusNode.unfocus();
       },
       child: TapRegion(
+        groupId: EditableText,
         onTapOutside: _handleTapOutside,
-        consumeOutsideTaps: true,
         child: AlertDialog(
           title: Text(widget.title),
           content: Column(
@@ -101,7 +113,10 @@ class _NameEntryDialogState extends State<_NameEntryDialog> {
                 controller: _controller,
                 focusNode: _focusNode,
                 autofocus: true,
-                decoration: InputDecoration(labelText: '${widget.title} name'),
+                textCapitalization: widget.textCapitalization,
+                decoration: InputDecoration(
+                  labelText: widget.fieldLabel ?? '${widget.title} name',
+                ),
                 onSubmitted: (_) =>
                     Navigator.pop(context, _controller.text.trim()),
               ),
@@ -115,7 +130,8 @@ class _NameEntryDialogState extends State<_NameEntryDialog> {
             TextButton(
               onPressed: () => Navigator.pop(context, _controller.text.trim()),
               child: Text(
-                widget.title.startsWith('Rename') ? 'Rename' : 'Create',
+                widget.actionLabel ??
+                    (widget.title.startsWith('Rename') ? 'Rename' : 'Create'),
               ),
             ),
           ],

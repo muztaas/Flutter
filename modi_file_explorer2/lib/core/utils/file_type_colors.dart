@@ -19,6 +19,7 @@ enum FileTypeColor {
   downloads,
   documents,
   apps,
+  comparer,
 }
 
 const Map<FileTypeColor, ({Color light, Color dark})> fileTypeColors = {
@@ -44,6 +45,7 @@ const Map<FileTypeColor, ({Color light, Color dark})> fileTypeColors = {
   FileTypeColor.downloads: (light: Color(0xFF2E7D32), dark: Color(0xFF81C784)),
   FileTypeColor.documents: (light: Color(0xFFFADA5E), dark: Color(0xFFFADA5E)),
   FileTypeColor.apps: (light: Color(0xFF5E35B1), dark: Color(0xFFB39DDB)),
+  FileTypeColor.comparer: (light: Color(0xFF00897B), dark: Color(0xFF80CBC4)),
 };
 
 Color fileTypeColor(BuildContext context, FileTypeColor type) {

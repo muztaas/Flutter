@@ -6,6 +6,8 @@ import android.app.usage.StorageStatsManager
 import android.content.Intent
 import android.content.ComponentName
 import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.res.Configuration
 import android.net.Uri
 import android.app.AlertDialog
 import android.graphics.Bitmap
@@ -37,12 +39,16 @@ import android.system.Os
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.common.text.CueGroup
 import androidx.core.content.FileProvider
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.embedding.android.FlutterActivity
@@ -304,6 +310,7 @@ class MainActivity : FlutterActivity() {
 	private val storageChannelName = "modi_file_explorer2/storage_volumes"
 	private val devicePowerChannelName = "modi_file_explorer2/device_power"
 	private val openWithChannelName = "modi_file_explorer2/open_with"
+	private val shareChannelName = "modi_file_explorer2/share"
 	private val navigationModeChannelName = "modi_file_explorer2/navigation_mode"
 	private val videoMediaChannelName = "modi_file_explorer2/video_media"
 	private val videoPlayerChannelName = "modi_file_explorer2/video_player"
@@ -322,6 +329,8 @@ class MainActivity : FlutterActivity() {
 	private var pptxPlatformChannel: PptxPlatformChannel? = null
 	private var videoPlayerEventSink: EventChannel.EventSink? = null
 	private var activeVideoPlayer: NativeVideoPlayer? = null
+	private var lastConfigurationOrientation = Configuration.ORIENTATION_UNDEFINED
+	private var activityResumed = false
 	private val videoMediaExecutor = ThreadPoolExecutor(
 		3,
 		3,
@@ -870,15 +879,19 @@ class MainActivity : FlutterActivity() {
 		initialHeight: Int?,
 		initialRotation: Int,
 		initialResumePositionMilliseconds: Long,
+		initialAutoPlay: Boolean,
 	) : Player.Listener {
 		private val textureSurface = Surface(textureEntry.surfaceTexture())
-		private val player = ExoPlayer.Builder(this@MainActivity)
+		private var player = ExoPlayer.Builder(this@MainActivity)
 			.setHandleAudioBecomingNoisy(true)
 			.build()
+		private var isServicePlayer = false
+		private var backgroundPlaybackEnabled = false
 		private var width = initialWidth ?: 0
 		private var height = initialHeight ?: 0
 		private var rotationDegrees = initialRotation
 		private var error: String? = null
+		private var subtitleCueText: String? = null
 		private var pendingResumePositionMilliseconds =
 			initialResumePositionMilliseconds.coerceAtLeast(0L)
 		private var resumeHandled = false
@@ -893,6 +906,7 @@ class MainActivity : FlutterActivity() {
 		}
 
 		init {
+			updateVideoOutputSize(width, height)
 			player.setAudioAttributes(
 				AudioAttributes.Builder()
 					.setUsage(C.USAGE_MEDIA)
@@ -902,11 +916,12 @@ class MainActivity : FlutterActivity() {
 			)
 			player.setVideoSurface(textureSurface)
 			player.addListener(this)
+			player.playWhenReady = initialAutoPlay
 			val file = File(path)
 			if (!file.isFile) {
 				error = "This device cannot play this video"
 			} else {
-				player.setMediaItem(MediaItem.fromUri(Uri.fromFile(file)))
+				player.setMediaItem(mediaItemFor(file))
 				player.prepare()
 			}
 			videoPlayerHandler.post(positionUpdate)
@@ -925,14 +940,14 @@ class MainActivity : FlutterActivity() {
 			if (playbackState == Player.STATE_READY && !resumeHandled) {
 				resumeHandled = true
 				val duration = player.duration
-				if (pendingResumePositionMilliseconds > 5_000L &&
-					duration > 0L &&
-					pendingResumePositionMilliseconds < duration - 10_000L
+				val resumePosition = pendingResumePositionMilliseconds
+				pendingResumePositionMilliseconds = 0L
+				if (resumePosition > 0L &&
+					(duration <= 0L || resumePosition < duration)
 				) {
-					resumedPositionMilliseconds = pendingResumePositionMilliseconds
-					player.seekTo(pendingResumePositionMilliseconds)
+					resumedPositionMilliseconds = resumePosition
+					player.seekTo(resumePosition)
 				}
-				player.play()
 			}
 			emit()
 		}
@@ -941,6 +956,28 @@ class MainActivity : FlutterActivity() {
 			width = videoSize.width
 			height = videoSize.height
 			rotationDegrees = videoSize.unappliedRotationDegrees
+			updateVideoOutputSize(width, height)
+			emit()
+		}
+
+		override fun onTracksChanged(tracks: Tracks) {
+			emit()
+		}
+
+		override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+			subtitleCueText = null
+			resumeHandled = pendingResumePositionMilliseconds <= 0L
+			resumedPositionMilliseconds = 0L
+			width = 0
+			height = 0
+			emit()
+		}
+
+		override fun onCues(cueGroup: CueGroup) {
+			subtitleCueText = cueGroup.cues
+				.mapNotNull { it.text?.toString()?.takeIf { text -> text.isNotBlank() } }
+				.joinToString("\n")
+				.ifBlank { null }
 			emit()
 		}
 
@@ -950,13 +987,102 @@ class MainActivity : FlutterActivity() {
 		}
 
 		fun pauseForBackground() {
-			player.pause()
+			if (!backgroundPlaybackEnabled) player.pause()
+		}
+
+		fun resumeToForeground() {
+			refreshVideoSurface()
+		}
+
+		fun refreshVideoSurface() {
+			if (!textureSurface.isValid) return
+			updateVideoOutputSize(width, height)
+			player.clearVideoSurface()
+			player.setVideoSurface(textureSurface)
+			emit()
+		}
+
+		private fun updateVideoOutputSize(width: Int, height: Int) {
+			if (width <= 0 || height <= 0) return
+			textureEntry.surfaceTexture().setDefaultBufferSize(width, height)
+		}
+
+		fun enableBackgroundPlayback(arguments: Map<*, *>, result: MethodChannel.Result) {
+			val currentPlayer = player
+			val reusingServicePlayer = isServicePlayer
+			val wasPlaying = currentPlayer.isPlaying
+			currentPlayer.pause()
+			if (!reusingServicePlayer) currentPlayer.clearVideoSurface()
+			audioPlaybackPlatformChannel?.startVideoPlayback(
+				arguments = arguments,
+				surface = textureSurface,
+				onPlayerReady = { sharedPlayer ->
+					if (!reusingServicePlayer) {
+						currentPlayer.removeListener(this)
+						currentPlayer.release()
+					}
+					player = sharedPlayer
+					player.addListener(this)
+					isServicePlayer = true
+					backgroundPlaybackEnabled = true
+					resumeHandled = true
+					error = null
+					emit()
+				},
+				result = object : MethodChannel.Result {
+					override fun success(value: Any?) {
+						result.success(value)
+					}
+
+					override fun error(code: String, message: String?, details: Any?) {
+						if (!reusingServicePlayer) {
+							currentPlayer.setVideoSurface(textureSurface)
+							if (wasPlaying) currentPlayer.play()
+						}
+						result.error(code, message, details)
+					}
+
+					override fun notImplemented() {
+						if (!reusingServicePlayer) {
+							currentPlayer.setVideoSurface(textureSurface)
+							if (wasPlaying) currentPlayer.play()
+						}
+						result.notImplemented()
+					}
+				},
+			) ?: result.error(
+				"AUDIO_SERVICE_UNAVAILABLE",
+				"The media playback service is unavailable",
+				null,
+			)
+		}
+
+		fun disableBackgroundPlayback() {
+			backgroundPlaybackEnabled = false
 		}
 
 		fun sessionMatches(candidate: String?): Boolean = candidate == sessionId
 
+		fun captureScreenshot(
+			videoName: String,
+			positionMilliseconds: Long,
+			result: MethodChannel.Result,
+		) {
+			VideoFrameScreenshot.captureAndSave(
+				context = this@MainActivity,
+				surface = textureSurface,
+				width = width,
+				height = height,
+				rotationDegrees = rotationDegrees,
+				videoName = videoName,
+				positionMilliseconds = positionMilliseconds,
+				result = result,
+			)
+		}
+
 		fun command(method: String, arguments: Map<*, *>) {
 			when (method) {
+				"disableBackgroundPlayback" -> disableBackgroundPlayback()
 				"play" -> player.play()
 				"pause" -> player.pause()
 				"seek" -> player.seekTo((arguments["positionMilliseconds"] as? Number)?.toLong() ?: 0L)
@@ -967,6 +1093,7 @@ class MainActivity : FlutterActivity() {
 				"setVolume" -> player.volume = (
 					(arguments["volume"] as? Number)?.toFloat() ?: 1f
 				).coerceIn(0f, 1f)
+				"selectSubtitleTrack" -> selectSubtitleTrack(arguments["trackId"] as? String)
 				"setWindowBrightness" -> {
 					val brightness = (arguments["brightness"] as? Number)?.toFloat() ?: 0.5f
 					window.attributes = window.attributes.apply {
@@ -998,21 +1125,105 @@ class MainActivity : FlutterActivity() {
 				return
 			}
 			error = null
+			subtitleCueText = null
 			pendingResumePositionMilliseconds =
 				(arguments["resumePositionMilliseconds"] as? Number)?.toLong()?.coerceAtLeast(0L) ?: 0L
+			player.playWhenReady = arguments["autoPlay"] as? Boolean ?: true
 			resumeHandled = false
 			resumedPositionMilliseconds = 0L
 			width = (arguments["width"] as? Number)?.toInt() ?: 0
 			height = (arguments["height"] as? Number)?.toInt() ?: 0
 			rotationDegrees = (arguments["rotationDegrees"] as? Number)?.toInt() ?: 0
-			player.setMediaItem(MediaItem.fromUri(Uri.fromFile(File(path))))
+			updateVideoOutputSize(width, height)
+			player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+				.clearOverridesOfType(C.TRACK_TYPE_TEXT)
+				.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+				.build()
+			val serviceQueueIndex = if (isServicePlayer) {
+				(0 until player.mediaItemCount).firstOrNull {
+					player.getMediaItemAt(it).mediaId == path
+				} ?: -1
+			} else {
+				-1
+			}
+			if (serviceQueueIndex >= 0) {
+				player.seekTo(serviceQueueIndex, pendingResumePositionMilliseconds)
+			} else {
+				player.setMediaItem(mediaItemFor(File(path)))
+			}
 			player.prepare()
-			player.play()
 			emit()
+		}
+
+		private fun selectSubtitleTrack(trackId: String?) {
+			val parameters = player.trackSelectionParameters.buildUpon()
+				.clearOverridesOfType(C.TRACK_TYPE_TEXT)
+			if (trackId == null) {
+				player.trackSelectionParameters = parameters
+					.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+					.build()
+				subtitleCueText = null
+				emit()
+				return
+			}
+
+			var subtitleIndex = 0
+			for (group in player.currentTracks.groups) {
+				if (group.type != C.TRACK_TYPE_TEXT) continue
+				for (trackIndex in 0 until group.length) {
+					if (trackId == "subtitle-$subtitleIndex" && group.isTrackSupported(trackIndex)) {
+						player.trackSelectionParameters = parameters
+							.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+							.setOverrideForType(
+								TrackSelectionOverride(group.mediaTrackGroup, listOf(trackIndex)),
+							)
+							.build()
+						emit()
+						return
+					}
+					if (group.isTrackSupported(trackIndex)) subtitleIndex++
+				}
+			}
+			throw IllegalArgumentException("The selected subtitle track is unavailable")
+		}
+
+		private fun subtitleTracks(): List<Map<String, Any?>> {
+			val result = mutableListOf<Map<String, Any?>>()
+			for (group in player.currentTracks.groups) {
+				if (group.type != C.TRACK_TYPE_TEXT) continue
+				for (trackIndex in 0 until group.length) {
+					if (!group.isTrackSupported(trackIndex)) continue
+					val format = group.getTrackFormat(trackIndex)
+					val id = "subtitle-${result.size}"
+					val language = format.language?.takeIf { it.isNotBlank() }
+					val label = format.label?.takeIf { it.isNotBlank() }
+						?: language
+						?: format.id?.takeIf { it.isNotBlank() }
+						?: "Subtitle ${result.size + 1}"
+					result.add(
+						mapOf(
+							"id" to id,
+							"label" to label,
+							"language" to language,
+							"isSelected" to group.isTrackSelected(trackIndex),
+						),
+					)
+				}
+			}
+			return result
 		}
 
 		fun emit() {
 			val duration = player.duration.takeIf { it >= 0L } ?: 0L
+			val subtitles = subtitleTracks()
+			val pausedAtVideoQueueEnd =
+				AudioPlaybackService.instance?.let { service ->
+					service.isVideoPlayback &&
+						service.activePlayer === player &&
+						player.pauseAtEndOfMediaItems &&
+						duration > 0L &&
+						player.currentPosition >= duration
+				} == true
 			videoPlayerEventSink?.success(
 				mapOf(
 					"sessionId" to sessionId,
@@ -1022,13 +1233,24 @@ class MainActivity : FlutterActivity() {
 								player.playbackState == Player.STATE_ENDED)
 					),
 					"isPlaying" to player.isPlaying,
-					"isEnded" to (player.playbackState == Player.STATE_ENDED),
+					"isEnded" to (
+						player.playbackState == Player.STATE_ENDED || pausedAtVideoQueueEnd
+					),
+					"currentPath" to (
+						player.currentMediaItem?.mediaId
+							?: player.currentMediaItem?.localConfiguration?.uri?.path
+					),
 					"positionMilliseconds" to player.currentPosition,
 					"durationMilliseconds" to duration,
 					"width" to width,
 					"height" to height,
 					"rotationDegrees" to rotationDegrees,
 					"resumedPositionMilliseconds" to resumedPositionMilliseconds,
+					"subtitleTracks" to subtitles,
+					"selectedSubtitleTrackId" to subtitles
+						.firstOrNull { it["isSelected"] == true }
+						?.get("id"),
+					"subtitleCueText" to subtitleCueText,
 					"error" to error,
 				),
 			)
@@ -1037,13 +1259,42 @@ class MainActivity : FlutterActivity() {
 		fun release() {
 			videoPlayerHandler.removeCallbacks(positionUpdate)
 			player.removeListener(this)
-			player.release()
+			if (isServicePlayer) {
+				audioPlaybackPlatformChannel?.stopVideoPlayback()
+			} else {
+				player.release()
+			}
 			textureSurface.release()
 			textureEntry.release()
 			window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 			window.attributes = window.attributes.apply {
 				screenBrightness = originalWindowBrightness
 			}
+		}
+
+		private fun mediaItemFor(file: File): MediaItem {
+			val subtitleMimeTypes = mapOf(
+				"srt" to MimeTypes.APPLICATION_SUBRIP,
+				"vtt" to MimeTypes.TEXT_VTT,
+				"ass" to MimeTypes.TEXT_SSA,
+			)
+			val baseName = file.nameWithoutExtension
+			val subtitles = subtitleMimeTypes.mapNotNull { (extension, mimeType) ->
+				val sidecar = file.parentFile?.listFiles()?.firstOrNull {
+					it.isFile &&
+						it.nameWithoutExtension.equals(baseName, ignoreCase = true) &&
+						it.extension.equals(extension, ignoreCase = true)
+				} ?: return@mapNotNull null
+				MediaItem.SubtitleConfiguration.Builder(Uri.fromFile(sidecar))
+					.setId(sidecar.name)
+					.setMimeType(mimeType)
+					.build()
+			}
+			return MediaItem.Builder()
+				.setMediaId(file.absolutePath)
+				.setUri(Uri.fromFile(file))
+				.setSubtitleConfigurations(subtitles)
+				.build()
 		}
 	}
 
@@ -1149,12 +1400,36 @@ class MainActivity : FlutterActivity() {
 		val retriever = MediaMetadataRetriever()
 		try {
 			retriever.setDataSource(path)
-			val frame = retriever.getScaledFrameAtTime(
-				0L,
-				MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-				width.coerceIn(1, 640),
-				height.coerceIn(1, 640),
-			) ?: return null
+			val durationUs = retriever.extractMetadata(
+				MediaMetadataRetriever.METADATA_KEY_DURATION,
+			)?.toLongOrNull()?.coerceAtLeast(0L)?.times(1000L) ?: 0L
+			val candidateTimesUs = if (durationUs > 0L) {
+				listOf(
+					0L,
+					durationUs / 20,
+					durationUs / 10,
+					durationUs / 4,
+					durationUs / 2,
+					durationUs * 3 / 4,
+					durationUs * 9 / 10,
+				).distinct()
+			} else {
+				listOf(0L, 500_000L, 1_500_000L, 3_000_000L, 5_000_000L)
+			}
+			val frame = candidateTimesUs.firstNotNullOfOrNull { timeUs ->
+				val candidate = retriever.getScaledFrameAtTime(
+					timeUs,
+					MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+					width.coerceIn(1, 640),
+					height.coerceIn(1, 640),
+				) ?: return@firstNotNullOfOrNull null
+				if (isBlankVideoFrame(candidate)) {
+					candidate.recycle()
+					null
+				} else {
+					candidate
+				}
+			} ?: return null
 			val rotation = retriever.extractMetadata(
 				MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION,
 			)?.toFloatOrNull() ?: 0f
@@ -1186,16 +1461,50 @@ class MainActivity : FlutterActivity() {
 		}
 	}
 
+	private fun isBlankVideoFrame(bitmap: Bitmap): Boolean {
+		val samplesPerSide = 12
+		var totalLuminance = 0
+		var darkPixels = 0
+		val sampleCount = samplesPerSide * samplesPerSide
+		for (y in 0 until samplesPerSide) {
+			val pixelY = (y * (bitmap.height - 1) / (samplesPerSide - 1))
+			for (x in 0 until samplesPerSide) {
+				val pixelX = (x * (bitmap.width - 1) / (samplesPerSide - 1))
+				val pixel = bitmap.getPixel(pixelX, pixelY)
+				val luminance = (
+					(android.graphics.Color.red(pixel) * 77) +
+						(android.graphics.Color.green(pixel) * 150) +
+						(android.graphics.Color.blue(pixel) * 29)
+					) shr 8
+				totalLuminance += luminance
+				if (luminance <= 20) darkPixels++
+			}
+		}
+		return totalLuminance / sampleCount < 10 &&
+			darkPixels >= sampleCount * 95 / 100
+	}
+
 	override fun onCreate(savedInstanceState: Bundle?) {
 		val darkTheme = getSharedPreferences("FlutterSharedPreferences", MODE_PRIVATE)
 			.getString("flutter.theme.mode", "light") == "dark"
 		applyApplicationNightMode(darkTheme)
 		setTheme(if (darkTheme) R.style.LaunchThemeDark else R.style.LaunchThemeLight)
 		super.onCreate(savedInstanceState)
+		lastConfigurationOrientation = resources.configuration.orientation
+	}
+
+	override fun onConfigurationChanged(newConfig: Configuration) {
+		super.onConfigurationChanged(newConfig)
+		if (lastConfigurationOrientation != newConfig.orientation) {
+			lastConfigurationOrientation = newConfig.orientation
+			if (activityResumed) activeVideoPlayer?.refreshVideoSurface()
+		}
 	}
 
 	override fun onResume() {
 		super.onResume()
+		activityResumed = true
+		activeVideoPlayer?.resumeToForeground()
 		val pending = pendingApkInstall ?: return
 		if (!pending.awaitingSettingsReturn) return
 		pending.awaitingSettingsReturn = false
@@ -1219,6 +1528,9 @@ class MainActivity : FlutterActivity() {
 		if (intent.getBooleanExtra(AudioPlaybackPlatformChannel.EXTRA_OPEN_AUDIO_TAB, false)) {
 			audioPlaybackPlatformChannel?.onNotificationTapped()
 		}
+	if (intent.getBooleanExtra(AudioPlaybackPlatformChannel.EXTRA_OPEN_VIDEO_PLAYER, false)) {
+		activeVideoPlayer?.emit()
+	}
 	}
 
 	private fun requestUnknownSourcesPermission(
@@ -1377,6 +1689,9 @@ class MainActivity : FlutterActivity() {
 		audioPlaybackPlatformChannel = AudioPlaybackPlatformChannel(
 			this,
 			flutterEngine.dartExecutor.binaryMessenger,
+			onAudioPlaybackStarting = {
+				activeVideoPlayer?.pauseForBackground()
+			},
 		)
 		archivePlatformChannel = ArchivePlatformChannel(
 			this,
@@ -1469,6 +1784,7 @@ class MainActivity : FlutterActivity() {
 								result.error("INVALID_ARGUMENT", "A player session and file path are required", null)
 								return@setMethodCallHandler
 							}
+							audioPlaybackPlatformChannel?.stopPlaybackForVideo()
 							activeVideoPlayer?.release()
 							val textureEntry = flutterEngine.renderer.createSurfaceTexture()
 							val player = NativeVideoPlayer(
@@ -1480,6 +1796,7 @@ class MainActivity : FlutterActivity() {
 								initialRotation = (arguments["rotationDegrees"] as? Number)?.toInt() ?: 0,
 								initialResumePositionMilliseconds =
 									(arguments["resumePositionMilliseconds"] as? Number)?.toLong() ?: 0L,
+								initialAutoPlay = arguments["autoPlay"] as? Boolean ?: true,
 							)
 							activeVideoPlayer = player
 							result.success(mapOf("textureId" to textureEntry.id()))
@@ -1511,6 +1828,24 @@ class MainActivity : FlutterActivity() {
 								if (call.method == "getWindowBrightness") {
 									val brightness = window.attributes.screenBrightness
 									result.success(if (brightness < 0f) 0.5f else brightness)
+									return@setMethodCallHandler
+								}
+								if (call.method == "captureScreenshot") {
+									val videoName = arguments["videoName"] as? String
+									val position = (arguments["positionMilliseconds"] as? Number)?.toLong()
+									if (videoName.isNullOrBlank() || position == null) {
+										result.error(
+											"INVALID_ARGUMENT",
+											"Video name and position are required for a screenshot",
+											null,
+										)
+										return@setMethodCallHandler
+									}
+									player.captureScreenshot(videoName, position, result)
+									return@setMethodCallHandler
+								}
+								if (call.method == "enableBackgroundPlayback") {
+									player.enableBackgroundPlayback(arguments, result)
 									return@setMethodCallHandler
 								}
 								player.command(call.method, arguments)
@@ -1820,6 +2155,70 @@ class MainActivity : FlutterActivity() {
 				}
 			}
 
+		MethodChannel(flutterEngine.dartExecutor.binaryMessenger, shareChannelName)
+			.setMethodCallHandler { call, result ->
+				if (call.method != "shareFiles") {
+					result.notImplemented()
+					return@setMethodCallHandler
+				}
+				val paths = call.argument<List<String>>("paths")
+				if (paths.isNullOrEmpty() || paths.any { it.isBlank() }) {
+					result.error("INVALID_ARGUMENT", "At least one file path is required", null)
+					return@setMethodCallHandler
+				}
+				try {
+					val files = paths.map { File(it) }
+					if (files.any { !it.isFile || !it.canRead() }) {
+						result.error("FILE_UNAVAILABLE", "A selected file is unavailable", null)
+						return@setMethodCallHandler
+					}
+
+					val uris = files.map {
+						FileProvider.getUriForFile(this, "$packageName.fileprovider", it)
+					}
+					val mimeTypes = files.map { file ->
+						file.extension.takeIf { it.isNotBlank() }
+							?.lowercase(Locale.ROOT)
+							?.let { MimeTypeMap.getSingleton().getMimeTypeFromExtension(it) }
+							?: "*/*"
+					}.distinct()
+					val mimeType = if (mimeTypes.size == 1) mimeTypes.single() else "*/*"
+					val shareIntent = if (uris.size == 1) {
+						Intent(Intent.ACTION_SEND).apply {
+							type = mimeType
+							putExtra(Intent.EXTRA_STREAM, uris.single())
+							clipData = ClipData.newUri(
+								contentResolver,
+								files.single().name,
+								uris.single(),
+							)
+						}
+					} else {
+						Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+							type = mimeType
+							putParcelableArrayListExtra(
+								Intent.EXTRA_STREAM,
+								ArrayList(uris),
+							)
+							clipData = ClipData.newUri(contentResolver, "Shared files", uris.first())
+							uris.drop(1).forEach { clipData?.addItem(ClipData.Item(it)) }
+						}
+					}.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+					startActivity(Intent.createChooser(shareIntent, "Share files"))
+					result.success(null)
+				} catch (error: ActivityNotFoundException) {
+					result.error("SHARE_UNAVAILABLE", "No app is available to share these files", null)
+				} catch (error: SecurityException) {
+					result.error(
+						"SHARE_PERMISSION_DENIED",
+						error.message ?: "Android denied access to a selected file",
+						null,
+					)
+				} catch (error: IllegalArgumentException) {
+					result.error("FILE_UNAVAILABLE", error.message ?: "A selected file is unavailable", null)
+				}
+			}
+
 		MethodChannel(flutterEngine.dartExecutor.binaryMessenger, devicePowerChannelName)
 			.setMethodCallHandler { call, result ->
 				if (call.method != "getPowerState") {
@@ -1937,6 +2336,7 @@ class MainActivity : FlutterActivity() {
 	}
 
 	override fun onPause() {
+		activityResumed = false
 		activeVideoPlayer?.pauseForBackground()
 		super.onPause()
 	}

@@ -8,6 +8,7 @@ import 'package:permission_handler/permission_handler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../core/filesystem/file_change_notifier.dart';
+import '../../core/providers/audio_page_settings_provider.dart';
 import '../../core/providers/audio_player_provider.dart';
 import '../../core/providers/sort_rules_provider.dart';
 import '../../core/providers/storage_providers.dart';
@@ -15,6 +16,8 @@ import '../../core/tabs/tabs_manager.dart';
 import '../../core/utils/file_type_colors.dart';
 import '../../domain/entities/audio_play_mode.dart';
 import '../../domain/entities/audio_playback_state.dart';
+import '../../domain/entities/audio_playlist.dart';
+import '../../domain/entities/audio_repeat_mode.dart';
 import '../../domain/entities/audio_track.dart';
 import '../common/detected_content_recovery.dart';
 import '../../domain/entities/sort_rule.dart';
@@ -22,6 +25,7 @@ import '../../domain/entities/storage_device.dart';
 import '../../domain/repositories/audio_player_repository.dart';
 import '../../domain/usecases/resolve_effective_sort_rule.dart';
 import '../common/animated_bar_visibility.dart';
+import 'audio_playback_selection.dart';
 
 class AudioPlayerTab extends ConsumerStatefulWidget {
   const AudioPlayerTab({
@@ -31,11 +35,13 @@ class AudioPlayerTab extends ConsumerStatefulWidget {
     required this.onTitleChanged,
     required this.onBack,
     this.queuePaths,
+    this.initialMode,
   });
 
   final String path;
   final Set<String> extensions;
   final List<String>? queuePaths;
+  final AudioPlayMode? initialMode;
   final ValueChanged<String> onTitleChanged;
   final VoidCallback onBack;
 
@@ -43,13 +49,18 @@ class AudioPlayerTab extends ConsumerStatefulWidget {
   ConsumerState<AudioPlayerTab> createState() => _AudioPlayerTabState();
 }
 
-class _AudioPlayerTabState extends ConsumerState<AudioPlayerTab> {
+class _AudioPlayerTabState extends ConsumerState<AudioPlayerTab>
+    with WidgetsBindingObserver {
   StreamSubscription<AudioPlaybackState>? _subscription;
   StreamSubscription<FileChangeEvent>? _fileChangeSubscription;
   AudioPlaybackState _state = const AudioPlaybackState();
   List<AudioTrack> _folderTracks = const [];
+  List<AudioTrack> _playlistTracks = const [];
   AudioPlayMode? _mode;
+  String? _currentPlaylistName;
   String? _currentPath;
+  String? _folderTracksFolderPath;
+  String? _folderTracksLoadingPath;
   String? _loadError;
   double? _seekPreviewMilliseconds;
   Uint8List? _artworkBytes;
@@ -57,16 +68,43 @@ class _AudioPlayerTabState extends ConsumerState<AudioPlayerTab> {
   int _artworkRequestId = 0;
   bool _nameLayerVisible = true;
   bool _isClosing = false;
+  bool _autoExitTriggered = false;
+  String? _playlistQueueBeingRestored;
   int _loadRequestId = 0;
   int _playbackEventRevision = 0;
+  Future<void> _playbackStatusUpdates = Future<void>.value();
+  String? _lastRecordedPath;
+  String? _lastCompletedPath;
+  String? _pendingOpenPath;
+  bool _appPaused = false;
 
-  List<AudioTrack> get _activeQueue => _mode == AudioPlayMode.singleTrack
-      ? _folderTracks.where((track) => track.path == _currentPath).toList()
-      : _folderTracks;
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    _appPaused = state == AppLifecycleState.paused;
+    if (state == AppLifecycleState.paused) {
+      unawaited(_pauseIfBackgroundAudioDisabled());
+    }
+  }
+
+  Future<void> _pauseIfBackgroundAudioDisabled() async {
+    await ref.read(audioPageSettingsProvider.notifier).ready;
+    if (!mounted || !_appPaused || !_state.isPlaying) return;
+    if (!ref.read(audioPageSettingsProvider).allowBackgroundPlayback) {
+      await _togglePlayback();
+    }
+  }
+
+  List<AudioTrack> get _activeQueue => switch (_mode) {
+    AudioPlayMode.singleTrack =>
+      _folderTracks.where((track) => track.path == _currentPath).toList(),
+    AudioPlayMode.playlist => _playlistTracks,
+    _ => _folderTracks,
+  };
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _subscription = ref
         .read(audioPlayerRepositoryProvider)
         .states
@@ -82,13 +120,27 @@ class _AudioPlayerTabState extends ConsumerState<AudioPlayerTab> {
   @override
   void didUpdateWidget(covariant AudioPlayerTab oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.path != widget.path) {
-      unawaited(_openTrack(widget.path));
+    if (oldWidget.path != widget.path ||
+        oldWidget.initialMode != widget.initialMode ||
+        !_sameQueuePaths(oldWidget.queuePaths, widget.queuePaths)) {
+      unawaited(_openTrack(widget.path, playImmediately: true));
     }
+  }
+
+  bool _sameQueuePaths(List<String>? left, List<String>? right) {
+    if (identical(left, right)) return true;
+    if (left == null || right == null || left.length != right.length) {
+      return false;
+    }
+    for (var index = 0; index < left.length; index++) {
+      if (left[index] != right[index]) return false;
+    }
+    return true;
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     unawaited(_subscription?.cancel());
     unawaited(_fileChangeSubscription?.cancel());
     super.dispose();
@@ -102,24 +154,42 @@ class _AudioPlayerTabState extends ConsumerState<AudioPlayerTab> {
       final playback = revision == _playbackEventRevision
           ? fetchedPlayback
           : _state;
-      final activePath = playback?.path;
+      final activePlayback = playback;
       if (!mounted || _isClosing) return;
-      if (playback == null || activePath == null || playback.queueLength == 0) {
-        await _openTrack(widget.path);
+      if (!shouldRestoreAudioPlayback(
+        playback: activePlayback,
+        requestedPath: widget.path,
+      )) {
+        await _openTrack(
+          widget.path,
+          playImmediately: (activePlayback?.queueLength ?? 0) > 0,
+        );
         return;
       }
 
+      if (activePlayback == null) return;
+      final activePath = activePlayback.path!;
       _currentPath = activePath;
-      _mode = playback.mode == AudioPlayMode.singleTrack.name
-          ? AudioPlayMode.singleTrack
-          : AudioPlayMode.folder;
+      _mode = _modeFromName(activePlayback.mode);
       setState(() {
-        _state = playback;
+        _state = activePlayback;
         _loadError = null;
       });
-      widget.onTitleChanged(playback.title ?? _fileName(activePath));
+      widget.onTitleChanged(activePlayback.title ?? _fileName(activePath));
       unawaited(_loadArtwork(activePath));
-      _folderTracks = await _createFolderSnapshot(activePath, repository);
+      _folderTracksFolderPath = File(activePath).parent.path;
+      _folderTracks = await _createFolderSnapshot(
+        activePath,
+        repository,
+        useInitialQueuePaths: _mode != AudioPlayMode.playlist,
+      );
+      if (_mode == AudioPlayMode.playlist &&
+          activePlayback.queuePaths.isNotEmpty) {
+        _playlistTracks = await repository.tracksForPaths(
+          activePlayback.queuePaths,
+        );
+        _currentPlaylistName = 'Playlist';
+      }
     } catch (error) {
       if (!mounted || _isClosing) return;
       debugPrint('Could not restore active audio playback state: $error');
@@ -129,9 +199,14 @@ class _AudioPlayerTabState extends ConsumerState<AudioPlayerTab> {
     }
   }
 
-  Future<void> _openTrack(String path) async {
+  Future<void> _openTrack(String path, {bool playImmediately = false}) async {
     final requestId = ++_loadRequestId;
+    _pendingOpenPath = path;
     _currentPath = path;
+    _folderTracks = const [];
+    _folderTracksFolderPath = File(path).parent.path;
+    _playlistTracks = const [];
+    _currentPlaylistName = null;
     if (mounted) {
       setState(() {
         _loadError = null;
@@ -142,26 +217,59 @@ class _AudioPlayerTabState extends ConsumerState<AudioPlayerTab> {
       await _requestNotificationPermissionIfNeeded();
       if (!mounted || _isClosing || requestId != _loadRequestId) return;
       final repository = ref.read(audioPlayerRepositoryProvider);
-      _folderTracks = await _createFolderSnapshot(path, repository);
+      final mode = widget.initialMode ?? await _loadPlayMode();
       if (!mounted || _isClosing || requestId != _loadRequestId) return;
-      _mode ??= await _loadPlayMode();
-      if (!mounted || _isClosing || requestId != _loadRequestId) return;
-      final queue = _activeQueue;
-      final index = queue.indexWhere((track) => track.path == path);
-      if (index < 0) {
-        throw FileSystemException(
-          'The selected audio file is unavailable',
-          path,
-        );
-      }
-      await repository.play(
-        queue,
-        index,
-        mode: _mode!.name,
-        preservePlayback: true,
+      final queue = initialAudioQueueForSelection(
+        path: path,
+        mode: mode,
+        queuePaths: widget.queuePaths,
       );
+      await playAudioSelection(
+        repository: repository,
+        queue: queue,
+        path: path,
+        mode: mode,
+        preservePlayback: !playImmediately,
+      );
+      if (!mounted || _isClosing || requestId != _loadRequestId) return;
+      _mode = mode;
+      _currentPath = path;
+      final settingsController = ref.read(audioPageSettingsProvider.notifier);
+      await settingsController.ready;
+      if (!playImmediately &&
+          !ref.read(audioPageSettingsProvider).autoPlayOnOpen) {
+        await repository.togglePlayback();
+      }
+      if (!mounted || _isClosing || requestId != _loadRequestId) return;
+      try {
+        final folderTracks = await _createFolderSnapshot(path, repository);
+        if (!mounted || _isClosing || requestId != _loadRequestId) return;
+        setState(() {
+          _folderTracks = folderTracks;
+          _folderTracksFolderPath = File(path).parent.path;
+        });
+        if (mode == AudioPlayMode.folder &&
+            _mode == mode &&
+            _currentPath == path) {
+          final index = folderTracks.indexWhere((track) => track.path == path);
+          if (index >= 0) {
+            await playAudioSelection(
+              repository: repository,
+              queue: folderTracks,
+              path: path,
+              mode: mode,
+              preservePlayback: true,
+            );
+          }
+        }
+      } catch (error) {
+        if (mounted && requestId == _loadRequestId) {
+          _showPlaybackError('Could not load tracks in this folder: $error');
+        }
+      }
     } catch (error) {
       if (!mounted || requestId != _loadRequestId) return;
+      if (_pendingOpenPath == path) _pendingOpenPath = null;
       setState(() {
         _loadError = 'Could not play ${_fileName(path)}: $error';
         _state = AudioPlaybackState(
@@ -176,8 +284,9 @@ class _AudioPlayerTabState extends ConsumerState<AudioPlayerTab> {
 
   Future<List<AudioTrack>> _createFolderSnapshot(
     String path,
-    AudioPlayerRepository repository,
-  ) async {
+    AudioPlayerRepository repository, {
+    bool useInitialQueuePaths = true,
+  }) async {
     await ref.read(sortRulesProvider.notifier).ready;
     final devices =
         ref.read(availableStorageDevicesProvider).asData?.value ??
@@ -207,17 +316,21 @@ class _AudioPlayerTabState extends ConsumerState<AudioPlayerTab> {
     return repository.tracksInFolder(
       path,
       extensions: widget.extensions,
-      orderedPaths: widget.queuePaths,
+      orderedPaths: useInitialQueuePaths ? widget.queuePaths : null,
       sortField: rule?.field ?? SortField.name,
       sortOrder: rule?.order ?? SortOrder.ascending,
     );
   }
 
   Future<AudioPlayMode> _loadPlayMode() async {
+    final initialMode = widget.initialMode;
+    if (initialMode != null) return initialMode;
     final preferences = await SharedPreferences.getInstance();
     return AudioPlayMode.values
             .where(
-              (mode) => mode.name == preferences.getString('audio.playMode'),
+              (mode) =>
+                  mode != AudioPlayMode.playlist &&
+                  mode.name == preferences.getString('audio.playMode'),
             )
             .firstOrNull ??
         AudioPlayMode.folder;
@@ -256,16 +369,55 @@ class _AudioPlayerTabState extends ConsumerState<AudioPlayerTab> {
   void _onPlaybackState(AudioPlaybackState state) {
     if (!mounted || _isClosing) return;
     _playbackEventRevision++;
+    final statusTransition = resolveAudioPlaybackStatusTransition(
+      state: state,
+      lastRecordedPath: _lastRecordedPath,
+      lastCompletedPath: _lastCompletedPath,
+    );
+    if (statusTransition.shouldMarkCompleted) {
+      _lastCompletedPath = statusTransition.completedPath;
+      _queuePlaybackStatusUpdate(
+        () => _markPlaybackCompleted(statusTransition.completedPath!),
+      );
+    }
+    if (_pendingOpenPath != null && state.path != _pendingOpenPath) return;
+    if (_pendingOpenPath == state.path) _pendingOpenPath = null;
     setState(() => _state = state);
-    _mode = state.mode == AudioPlayMode.singleTrack.name
-        ? AudioPlayMode.singleTrack
-        : AudioPlayMode.folder;
+    _mode = _modeFromName(state.mode);
     if (state.path != null) {
       _currentPath = state.path;
+      if (_mode == AudioPlayMode.playlist) {
+        unawaited(_ensurePlaylistFolderTracks(state.path!));
+      }
+      if (statusTransition.shouldRecordCurrentPath) {
+        _lastRecordedPath = state.path;
+        if (!state.isPlaybackCompleted) {
+          _queuePlaybackStatusUpdate(
+            () => _recordRecentlyPlayed(
+              state.path!,
+              previousPath: statusTransition.previousPath,
+              previousCompleted: statusTransition.previousCompleted,
+            ),
+          );
+        }
+        if (_lastCompletedPath != state.path) _lastCompletedPath = null;
+      } else if (!state.isPlaybackCompleted &&
+          _lastCompletedPath == state.path) {
+        _lastCompletedPath = null;
+      }
       if (_artworkPath != state.path) {
         unawaited(_loadArtwork(state.path!));
       }
     }
+    if (_mode == AudioPlayMode.playlist &&
+        state.queuePaths.isNotEmpty &&
+        !_sameQueuePaths(
+          _playlistTracks.map((track) => track.path).toList(),
+          state.queuePaths,
+        )) {
+      unawaited(_restorePlaylistQueue(state.queuePaths));
+    }
+    unawaited(_maybeExitAfterPlayback(state));
     if (state.notificationTapped) {
       final tab = TabsManager.instance.audioPlayerTab;
       if (tab != null) TabsManager.instance.focusTabById(tab.id);
@@ -285,6 +437,117 @@ class _AudioPlayerTabState extends ConsumerState<AudioPlayerTab> {
       final tab = TabsManager.instance.audioPlayerTab;
       if (tab != null) TabsManager.instance.closeTab(tab);
     }
+  }
+
+  Future<void> _ensurePlaylistFolderTracks(String path) async {
+    final folderPath = File(path).parent.path;
+    if (_folderTracksFolderPath == folderPath ||
+        _folderTracksLoadingPath == folderPath) {
+      return;
+    }
+    _folderTracksLoadingPath = folderPath;
+    try {
+      final tracks = await _createFolderSnapshot(
+        path,
+        ref.read(audioPlayerRepositoryProvider),
+        useInitialQueuePaths: false,
+      );
+      if (!mounted ||
+          _mode != AudioPlayMode.playlist ||
+          File(_currentPath ?? path).parent.path != folderPath) {
+        return;
+      }
+      _folderTracks = tracks;
+      _folderTracksFolderPath = folderPath;
+      setState(() {});
+    } catch (error) {
+      if (mounted) {
+        _showPlaybackError('Could not load tracks in this folder: $error');
+      }
+    } finally {
+      if (_folderTracksLoadingPath == folderPath) {
+        _folderTracksLoadingPath = null;
+      }
+    }
+  }
+
+  void _queuePlaybackStatusUpdate(Future<void> Function() update) {
+    _playbackStatusUpdates = _playbackStatusUpdates.then((_) => update());
+  }
+
+  Future<void> _recordRecentlyPlayed(
+    String path, {
+    String? previousPath,
+    required bool previousCompleted,
+  }) async {
+    try {
+      await ref
+          .read(audioPlayerRepositoryProvider)
+          .recordRecentlyPlayed(
+            path,
+            previousPath: previousPath,
+            previousCompleted: previousCompleted,
+          );
+    } catch (error) {
+      debugPrint('Could not save recently played audio: $error');
+    }
+  }
+
+  Future<void> _markPlaybackCompleted(String path) async {
+    try {
+      await ref
+          .read(audioPlayerRepositoryProvider)
+          .markAudioPlaybackCompleted(path);
+    } catch (error) {
+      debugPrint('Could not update completed audio status: $error');
+    }
+  }
+
+  Future<void> _restorePlaylistQueue(List<String> paths) async {
+    final signature = paths.join('\u0000');
+    if (_playlistQueueBeingRestored == signature) return;
+    _playlistQueueBeingRestored = signature;
+    try {
+      final tracks = await ref
+          .read(audioPlayerRepositoryProvider)
+          .tracksForPaths(paths);
+      if (!mounted ||
+          _mode != AudioPlayMode.playlist ||
+          !_sameQueuePaths(_state.queuePaths, paths)) {
+        return;
+      }
+      setState(() => _playlistTracks = tracks);
+    } catch (error) {
+      if (mounted) {
+        _showPlaybackError('Could not restore the audio playlist: $error');
+      }
+    } finally {
+      if (_playlistQueueBeingRestored == signature) {
+        _playlistQueueBeingRestored = null;
+      }
+    }
+  }
+
+  Future<void> _maybeExitAfterPlayback(AudioPlaybackState state) async {
+    if (_autoExitTriggered) return;
+    await ref.read(audioPageSettingsProvider.notifier).ready;
+    if (!mounted ||
+        _isClosing ||
+        _autoExitTriggered ||
+        !shouldExitAudioPlayerAfterPlayback(
+          state: state,
+          exitAfterPlayback: ref
+              .read(audioPageSettingsProvider)
+              .exitPlayerAfterPlayback,
+          repeatOverridesAutoExit: ref
+              .read(audioPageSettingsProvider)
+              .repeatOverridesAutoExit,
+        )) {
+      return;
+    }
+    _autoExitTriggered = true;
+    _isClosing = true;
+    widget.onBack();
   }
 
   Future<void> _loadArtwork(String path) async {
@@ -312,25 +575,40 @@ class _AudioPlayerTabState extends ConsumerState<AudioPlayerTab> {
     final previousMode = _mode;
     if (previousMode == null) return;
     try {
-      final queue = mode == AudioPlayMode.singleTrack
-          ? _folderTracks.where((track) => track.path == currentPath).toList()
-          : _folderTracks;
+      final queue = switch (mode) {
+        AudioPlayMode.singleTrack =>
+          _folderTracks.where((track) => track.path == currentPath).toList(),
+        AudioPlayMode.playlist => _playlistTracks,
+        AudioPlayMode.folder => _folderTracks,
+      };
       final index = queue.indexWhere((track) => track.path == currentPath);
       if (index < 0) {
         throw StateError('The current audio is no longer in the queue');
       }
       final preferences = await SharedPreferences.getInstance();
-      await preferences.setString('audio.playMode', mode.name);
+      if (mode != AudioPlayMode.playlist) {
+        await preferences.setString('audio.playMode', mode.name);
+      }
       try {
+        if (mode == AudioPlayMode.singleTrack) {
+          await ref
+              .read(audioPlayerRepositoryProvider)
+              .setRepeatMode(AudioRepeatMode.off);
+        }
         await ref
             .read(audioPlayerRepositoryProvider)
             .play(queue, index, mode: mode.name, preservePlayback: true);
       } catch (_) {
-        await preferences.setString('audio.playMode', previousMode.name);
+        if (previousMode != AudioPlayMode.playlist) {
+          await preferences.setString('audio.playMode', previousMode.name);
+        }
         rethrow;
       }
       if (!mounted) return;
-      setState(() => _mode = mode);
+      setState(() {
+        _mode = mode;
+        if (mode != AudioPlayMode.playlist) _currentPlaylistName = null;
+      });
     } catch (error) {
       if (!mounted) return;
       _showPlaybackError('Could not change the play mode: $error');
@@ -439,15 +717,290 @@ class _AudioPlayerTabState extends ConsumerState<AudioPlayerTab> {
     'Could not control audio playback',
   );
 
-  Future<void> _skipPrevious() => _runPlayerAction(
-    () => ref.read(audioPlayerRepositoryProvider).skipPrevious(),
-    'Could not go to the previous track',
+  Future<void> _skipPrevious() async {
+    if (_mode == AudioPlayMode.singleTrack) {
+      await _playAdjacentFolderTrack(-1);
+      return;
+    }
+    await _runPlayerAction(
+      () => ref.read(audioPlayerRepositoryProvider).skipPrevious(),
+      'Could not go to the previous track',
+    );
+  }
+
+  Future<void> _skipNext() async {
+    if (_mode == AudioPlayMode.singleTrack) {
+      await _playAdjacentFolderTrack(1);
+      return;
+    }
+    await _runPlayerAction(
+      () => ref.read(audioPlayerRepositoryProvider).skipNext(),
+      'Could not go to the next track',
+    );
+  }
+
+  Future<void> _playAdjacentFolderTrack(int offset) async {
+    final currentIndex = _folderTracks.indexWhere(
+      (track) => track.path == _currentPath,
+    );
+    final nextIndex = currentIndex + offset;
+    if (currentIndex < 0 ||
+        nextIndex < 0 ||
+        nextIndex >= _folderTracks.length) {
+      return;
+    }
+    await _playFolderTrack(_folderTracks[nextIndex]);
+  }
+
+  Future<void> _cycleRepeatMode() => _runPlayerAction(
+    () => ref
+        .read(audioPlayerRepositoryProvider)
+        .setRepeatMode(_state.repeat.next),
+    'Could not change repeat mode',
   );
 
-  Future<void> _skipNext() => _runPlayerAction(
-    () => ref.read(audioPlayerRepositoryProvider).skipNext(),
-    'Could not go to the next track',
+  Future<void> _setPlaybackSpeed(double speed) => _runPlayerAction(
+    () => ref.read(audioPlayerRepositoryProvider).setPlaybackSpeed(speed),
+    'Could not change playback speed',
   );
+
+  Future<void> _setVolume(double volume) => _runPlayerAction(
+    () => ref.read(audioPlayerRepositoryProvider).setVolume(volume),
+    'Could not change audio volume',
+  );
+
+  Future<void> _setMediaVolume(double volume) => _runPlayerAction(
+    () => ref.read(audioPlayerRepositoryProvider).setMediaVolume(volume),
+    'Could not change media volume',
+  );
+
+  Future<void> _showVolumeDialog() async {
+    final repository = ref.read(audioPlayerRepositoryProvider);
+    double mediaVolume;
+    try {
+      mediaVolume = await repository.getMediaVolume();
+    } catch (error) {
+      if (mounted) _showPlaybackError('Could not read media volume: $error');
+      return;
+    }
+    if (!mounted) return;
+    await showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      builder: (_) => _AudioVolumePanel(
+        repository: repository,
+        initialMediaVolume: mediaVolume,
+        initialPlayerVolume: _state.volume,
+        onSetMediaVolume: _setMediaVolume,
+        onSetPlayerVolume: _setVolume,
+        onError: (message) => _showPlaybackError(message),
+      ),
+    );
+  }
+
+  Future<void> _showPlaylistChooser() async {
+    List<AudioPlaylist> playlists;
+    try {
+      playlists = await ref.read(audioPlayerRepositoryProvider).listPlaylists();
+    } catch (error) {
+      if (mounted) {
+        _showPlaybackError('Could not load saved playlists: $error');
+      }
+      return;
+    }
+    if (!mounted) return;
+    final selected = await showModalBottomSheet<Object>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (_) => DraggableScrollableSheet(
+        expand: false,
+        initialChildSize: 0.75,
+        minChildSize: 0.25,
+        maxChildSize: 0.92,
+        shouldCloseOnMinExtent: true,
+        builder: (sheetContext, scrollController) => SafeArea(
+          child: ListView(
+            controller: scrollController,
+            children: [
+              if (_mode == AudioPlayMode.playlist) ...[
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
+                  child: Text(
+                    'Current playlist',
+                    style: Theme.of(sheetContext).textTheme.titleMedium,
+                  ),
+                ),
+                for (final track in _playlistTracks)
+                  ListTile(
+                    leading: Icon(
+                      track.path == _currentPath
+                          ? Icons.equalizer
+                          : Icons.music_note,
+                    ),
+                    title: Text(track.title, maxLines: 1),
+                    subtitle: Text(track.folder, maxLines: 1),
+                    selected: track.path == _currentPath,
+                    onTap: () => Navigator.pop(
+                      sheetContext,
+                      _AudioTrackChoice(track, useCurrentQueue: true),
+                    ),
+                  ),
+                const Divider(),
+              ],
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
+                child: Text(
+                  'Same folder',
+                  style: Theme.of(sheetContext).textTheme.titleMedium,
+                ),
+              ),
+              if (_folderTracks.isEmpty)
+                const ListTile(title: Text('No other audio files found')),
+              for (final track in _folderTracks)
+                ListTile(
+                  leading: Icon(
+                    track.path == _currentPath
+                        ? Icons.equalizer
+                        : Icons.music_note,
+                  ),
+                  title: Text(track.title, maxLines: 1),
+                  subtitle: Text(track.folder, maxLines: 1),
+                  selected: track.path == _currentPath,
+                  onTap: () => Navigator.pop(
+                    sheetContext,
+                    _AudioTrackChoice(track, useCurrentQueue: false),
+                  ),
+                ),
+              const Divider(),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+                child: Text(
+                  'Saved playlists',
+                  style: Theme.of(sheetContext).textTheme.titleMedium,
+                ),
+              ),
+              if (playlists.isEmpty)
+                const ListTile(title: Text('No saved playlists')),
+              for (final playlist in playlists)
+                ListTile(
+                  leading: const Icon(Icons.queue_music),
+                  title: Text(playlist.name, maxLines: 1),
+                  subtitle: Text('${playlist.trackPaths.length} tracks'),
+                  onTap: () => Navigator.pop(sheetContext, playlist),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (!mounted || selected == null) return;
+    if (selected is _AudioTrackChoice) {
+      if (selected.useCurrentQueue) {
+        await _playCurrentQueueTrack(selected.track);
+      } else {
+        await _playFolderTrack(selected.track);
+      }
+    } else if (selected is AudioPlaylist) {
+      await _playSavedPlaylist(selected);
+    }
+  }
+
+  Future<void> _playCurrentQueueTrack(AudioTrack track) async {
+    final mode = _mode;
+    final queue = _activeQueue;
+    if (mode == null || queue.isEmpty) return;
+    final index = queue.indexWhere((item) => item.path == track.path);
+    if (index < 0) return;
+    try {
+      await ref
+          .read(audioPlayerRepositoryProvider)
+          .play(queue, index, mode: mode.name);
+    } catch (error) {
+      if (mounted) _showPlaybackError('Could not play ${track.title}: $error');
+    }
+  }
+
+  Future<void> _playFolderTrack(AudioTrack track) async {
+    final repository = ref.read(audioPlayerRepositoryProvider);
+    final mode = _mode == AudioPlayMode.singleTrack
+        ? AudioPlayMode.singleTrack
+        : AudioPlayMode.folder;
+    final queue = mode == AudioPlayMode.singleTrack ? [track] : _folderTracks;
+    final index = queue.indexWhere((item) => item.path == track.path);
+    if (index < 0) return;
+    try {
+      await repository.play(queue, index, mode: mode.name);
+      if (!mounted) return;
+      setState(() {
+        _mode = mode;
+        _currentPlaylistName = null;
+      });
+    } catch (error) {
+      if (mounted) _showPlaybackError('Could not play ${track.title}: $error');
+    }
+  }
+
+  Future<void> _playSavedPlaylist(AudioPlaylist playlist) async {
+    final repository = ref.read(audioPlayerRepositoryProvider);
+    try {
+      final tracks = await repository.tracksForPaths(playlist.trackPaths);
+      if (!mounted) return;
+      if (tracks.isEmpty) {
+        _showPlaybackError('No available audio files in "${playlist.name}".');
+        return;
+      }
+      if (tracks.length < playlist.trackPaths.length) {
+        _showPlaybackError(
+          'Some unavailable tracks were skipped in "${playlist.name}".',
+        );
+      }
+      final currentIndex = tracks.indexWhere(
+        (track) => track.path == _currentPath,
+      );
+      final startIndex = currentIndex < 0 ? 0 : currentIndex;
+      final folderTracks = await _createFolderSnapshot(
+        tracks[startIndex].path,
+        repository,
+        useInitialQueuePaths: false,
+      );
+      if (!mounted) return;
+      final previousPlaylistTracks = _playlistTracks;
+      final previousFolderTracks = _folderTracks;
+      final previousFolderTracksFolderPath = _folderTracksFolderPath;
+      final previousMode = _mode;
+      final previousPlaylistName = _currentPlaylistName;
+      setState(() {
+        _playlistTracks = tracks;
+        _folderTracks = folderTracks;
+        _folderTracksFolderPath = File(tracks[startIndex].path).parent.path;
+        _mode = AudioPlayMode.playlist;
+        _currentPlaylistName = playlist.name;
+      });
+      try {
+        await repository.play(
+          tracks,
+          startIndex,
+          mode: AudioPlayMode.playlist.name,
+        );
+      } catch (_) {
+        if (mounted) {
+          setState(() {
+            _playlistTracks = previousPlaylistTracks;
+            _folderTracks = previousFolderTracks;
+            _folderTracksFolderPath = previousFolderTracksFolderPath;
+            _mode = previousMode;
+            _currentPlaylistName = previousPlaylistName;
+          });
+        }
+        rethrow;
+      }
+    } catch (error) {
+      if (mounted) {
+        _showPlaybackError('Could not play "${playlist.name}": $error');
+      }
+    }
+  }
 
   Future<void> _seekTo(double milliseconds) => _runPlayerAction(
     () => ref.read(audioPlayerRepositoryProvider).seekTo(milliseconds.round()),
@@ -470,6 +1023,12 @@ class _AudioPlayerTabState extends ConsumerState<AudioPlayerTab> {
       ..hideCurrentSnackBar()
       ..showSnackBar(SnackBar(content: Text(message)));
   }
+
+  AudioPlayMode _modeFromName(String mode) => switch (mode) {
+    'singleTrack' => AudioPlayMode.singleTrack,
+    'playlist' => AudioPlayMode.playlist,
+    _ => AudioPlayMode.folder,
+  };
 
   String _fileName(String path) =>
       path
@@ -520,8 +1079,14 @@ class _AudioPlayerTabState extends ConsumerState<AudioPlayerTab> {
         ? 1
         : (_state.queueIndex + 1).clamp(1, total == 0 ? 1 : total);
     final singleMode = _mode == AudioPlayMode.singleTrack;
-    final canSkipNext = !singleMode && _state.queueIndex + 1 < total;
-    final canSkipPrevious = !singleMode;
+    final singleTrackIndex = _folderTracks.indexWhere(
+      (track) => track.path == _currentPath,
+    );
+    final canSkipNext = singleMode
+        ? singleTrackIndex >= 0 && singleTrackIndex + 1 < _folderTracks.length
+        : _state.queueIndex + 1 < total ||
+              (_state.repeat == AudioRepeatMode.all && total > 0);
+    final canSkipPrevious = singleMode ? singleTrackIndex > 0 : true;
     final accent = fileTypeColor(context, FileTypeColor.audio);
 
     return Scaffold(
@@ -576,15 +1141,21 @@ class _AudioPlayerTabState extends ConsumerState<AudioPlayerTab> {
                     ),
                     const SizedBox(height: 20),
                     SegmentedButton<AudioPlayMode>(
-                      segments: const [
-                        ButtonSegment(
+                      showSelectedIcon: false,
+                      segments: [
+                        const ButtonSegment(
                           value: AudioPlayMode.singleTrack,
                           label: Text('This audio'),
                         ),
-                        ButtonSegment(
+                        const ButtonSegment(
                           value: AudioPlayMode.folder,
                           label: Text('All in folder'),
                         ),
+                        if (_mode == AudioPlayMode.playlist)
+                          const ButtonSegment(
+                            value: AudioPlayMode.playlist,
+                            label: Text('Playlist'),
+                          ),
                       ],
                       selected: {_mode ?? AudioPlayMode.folder},
                       onSelectionChanged: _state.isLoading
@@ -654,11 +1225,88 @@ class _AudioPlayerTabState extends ConsumerState<AudioPlayerTab> {
                         ),
                       ],
                     ),
-                    if (_state.isLoading)
-                      const Padding(
-                        padding: EdgeInsets.only(top: 16),
-                        child: CircularProgressIndicator(),
+                    const SizedBox(height: 8),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                      children: [
+                        IconButton(
+                          tooltip: _state.repeat.label,
+                          onPressed: singleMode ? null : _cycleRepeatMode,
+                          icon: Badge(
+                            isLabelVisible:
+                                _state.repeat == AudioRepeatMode.one,
+                            label: const Text('1'),
+                            child: Icon(
+                              Icons.repeat,
+                              color: _state.repeat == AudioRepeatMode.off
+                                  ? null
+                                  : Theme.of(context).colorScheme.primary,
+                            ),
+                          ),
+                        ),
+                        IconButton(
+                          tooltip: _currentPlaylistName == null
+                              ? 'Playlist and same-folder tracks'
+                              : 'Playlist: $_currentPlaylistName',
+                          onPressed: _showPlaylistChooser,
+                          icon: const Icon(Icons.queue_music),
+                        ),
+                        PopupMenuButton<double>(
+                          tooltip: 'Playback speed',
+                          initialValue: _state.playbackSpeed,
+                          onSelected: (speed) =>
+                              unawaited(_setPlaybackSpeed(speed)),
+                          itemBuilder: (context) => [
+                            for (final speed in const [
+                              0.5,
+                              0.75,
+                              1.0,
+                              1.25,
+                              1.5,
+                              2.0,
+                            ])
+                              PopupMenuItem(
+                                value: speed,
+                                child: Row(
+                                  children: [
+                                    SizedBox(
+                                      width: 52,
+                                      child: Text('${speed}x'),
+                                    ),
+                                    if (_state.playbackSpeed == speed)
+                                      const Icon(Icons.check),
+                                  ],
+                                ),
+                              ),
+                          ],
+                          child: Padding(
+                            padding: const EdgeInsets.all(12),
+                            child: Text(
+                              '${_state.playbackSpeed}x',
+                              style: Theme.of(context).textTheme.labelLarge,
+                            ),
+                          ),
+                        ),
+                        IconButton(
+                          tooltip: 'Volume',
+                          onPressed: _showVolumeDialog,
+                          icon: Icon(
+                            _state.volume == 0
+                                ? Icons.volume_off
+                                : Icons.volume_up,
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 16),
+                    SizedBox(
+                      height: 40,
+                      child: Center(
+                        child: _state.isLoading
+                            ? const CircularProgressIndicator()
+                            : const SizedBox.shrink(),
                       ),
+                    ),
                     if (_loadError != null)
                       Padding(
                         padding: const EdgeInsets.only(top: 16),
@@ -700,6 +1348,11 @@ class _AudioPlayerTabState extends ConsumerState<AudioPlayerTab> {
                       padding: const EdgeInsets.symmetric(horizontal: 14),
                       child: Row(
                         children: [
+                          IconButton(
+                            tooltip: 'Back',
+                            onPressed: widget.onBack,
+                            icon: const Icon(Icons.arrow_back),
+                          ),
                           Expanded(
                             child: Column(
                               mainAxisAlignment: MainAxisAlignment.center,
@@ -720,11 +1373,6 @@ class _AudioPlayerTabState extends ConsumerState<AudioPlayerTab> {
                               ],
                             ),
                           ),
-                          IconButton(
-                            tooltip: 'Back',
-                            onPressed: widget.onBack,
-                            icon: const Icon(Icons.arrow_back),
-                          ),
                         ],
                       ),
                     ),
@@ -737,4 +1385,168 @@ class _AudioPlayerTabState extends ConsumerState<AudioPlayerTab> {
       ),
     );
   }
+}
+
+class _AudioTrackChoice {
+  const _AudioTrackChoice(this.track, {required this.useCurrentQueue});
+
+  final AudioTrack track;
+  final bool useCurrentQueue;
+}
+
+class _AudioVolumePanel extends StatefulWidget {
+  const _AudioVolumePanel({
+    required this.repository,
+    required this.initialMediaVolume,
+    required this.initialPlayerVolume,
+    required this.onSetMediaVolume,
+    required this.onSetPlayerVolume,
+    required this.onError,
+  });
+
+  final AudioPlayerRepository repository;
+  final double initialMediaVolume;
+  final double initialPlayerVolume;
+  final Future<void> Function(double) onSetMediaVolume;
+  final Future<void> Function(double) onSetPlayerVolume;
+  final ValueChanged<String> onError;
+
+  @override
+  State<_AudioVolumePanel> createState() => _AudioVolumePanelState();
+}
+
+class _AudioVolumePanelState extends State<_AudioVolumePanel> {
+  static const _syncInterval = Duration(milliseconds: 350);
+
+  late double _mediaVolume;
+  late double _playerVolume;
+  Timer? _syncTimer;
+  bool _isReadingMediaVolume = false;
+  int _pendingMediaVolumeWrites = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _mediaVolume = widget.initialMediaVolume;
+    _playerVolume = widget.initialPlayerVolume.clamp(0.0, 1.0).toDouble();
+    _syncTimer = Timer.periodic(
+      _syncInterval,
+      (_) => unawaited(_syncDeviceMediaVolume()),
+    );
+  }
+
+  @override
+  void dispose() {
+    _syncTimer?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _syncDeviceMediaVolume() async {
+    if (!mounted || _isReadingMediaVolume || _pendingMediaVolumeWrites > 0) {
+      return;
+    }
+    _isReadingMediaVolume = true;
+    try {
+      final volume = await widget.repository.getMediaVolume();
+      if (!mounted || (volume - _mediaVolume).abs() < 0.001) return;
+      setState(() => _mediaVolume = volume.clamp(0.0, 1.0).toDouble());
+    } catch (error) {
+      _syncTimer?.cancel();
+      if (mounted) {
+        widget.onError('Could not sync device media volume: $error');
+      }
+    } finally {
+      _isReadingMediaVolume = false;
+    }
+  }
+
+  Future<void> _setMediaVolume(double volume) async {
+    setState(() => _mediaVolume = volume);
+    _pendingMediaVolumeWrites++;
+    try {
+      await widget.onSetMediaVolume(volume);
+    } finally {
+      _pendingMediaVolumeWrites--;
+      if (_pendingMediaVolumeWrites == 0) {
+        unawaited(_syncDeviceMediaVolume());
+      }
+    }
+  }
+
+  Future<void> _setPlayerVolume(double volume) async {
+    setState(() => _playerVolume = volume);
+    await widget.onSetPlayerVolume(volume);
+  }
+
+  Widget _volumeSlider({
+    required IconData icon,
+    required String title,
+    required String subtitle,
+    required double value,
+    required ValueChanged<double> onChanged,
+  }) => Column(
+    crossAxisAlignment: CrossAxisAlignment.start,
+    children: [
+      Row(
+        children: [
+          Icon(icon, size: 20),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(title, style: Theme.of(context).textTheme.titleSmall),
+                Text(subtitle, style: Theme.of(context).textTheme.bodySmall),
+              ],
+            ),
+          ),
+          Text('${(value * 100).round()}%'),
+        ],
+      ),
+      SizedBox(
+        height: 34,
+        child: Slider(
+          min: 0,
+          max: 1,
+          value: value.clamp(0.0, 1.0).toDouble(),
+          onChanged: onChanged,
+        ),
+      ),
+    ],
+  );
+
+  @override
+  Widget build(BuildContext context) => SafeArea(
+    child: Padding(
+      padding: const EdgeInsets.fromLTRB(20, 4, 20, 16),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Align(
+            alignment: Alignment.centerLeft,
+            child: Text(
+              'Volume',
+              style: Theme.of(context).textTheme.titleMedium,
+            ),
+          ),
+          const SizedBox(height: 12),
+          _volumeSlider(
+            icon: Icons.volume_up,
+            title: 'Device media volume',
+            subtitle: 'Shared with video playback',
+            value: _mediaVolume,
+            onChanged: (value) => unawaited(_setMediaVolume(value)),
+          ),
+          const SizedBox(height: 8),
+          _volumeSlider(
+            icon: Icons.graphic_eq,
+            title: 'Player volume',
+            subtitle: 'Relative to device media volume',
+            value: _playerVolume,
+            onChanged: (value) => unawaited(_setPlayerVolume(value)),
+          ),
+        ],
+      ),
+    ),
+  );
 }

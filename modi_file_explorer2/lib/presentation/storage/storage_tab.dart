@@ -13,6 +13,7 @@ import 'package:permission_handler/permission_handler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../../core/providers/settings_provider.dart';
 import '../../core/providers/search_provider.dart';
+import '../../core/providers/share_provider.dart';
 import '../../core/providers/storage_providers.dart';
 import '../../core/filesystem/file_change_notifier.dart';
 import '../../core/filesystem/filesystem_cache.dart';
@@ -26,6 +27,7 @@ import '../../core/providers/sort_rules_provider.dart';
 import '../../core/constants/branding.dart';
 import '../../core/constants/selection_long_press_delay.dart';
 import '../../core/tabs/tabs_manager.dart';
+import '../../domain/entities/comparer_source.dart';
 import '../../core/utils/format_bytes.dart';
 import '../../core/utils/display_file_name.dart';
 import '../../core/utils/font_scaled_spacing.dart';
@@ -40,6 +42,7 @@ import '../../domain/entities/storage_device.dart';
 import '../../domain/entities/sort_rule.dart';
 import '../../domain/entities/open_with_app.dart';
 import '../../domain/entities/video_player_item.dart';
+import '../../domain/entities/audio_play_mode.dart';
 import '../../domain/utils/shared_storage_scan_scope.dart';
 import '../../domain/utils/file_visibility.dart';
 import '../../domain/usecases/resolve_effective_sort_rule.dart';
@@ -1868,13 +1871,8 @@ class StorageTabState extends ConsumerState<StorageTab>
         await _refreshCategorySnapshot(root, RefreshPriority.visiblePage);
       } else if (_dir != null) {
         final currentPath = _dir!.path;
-        final driveRoot = _drivePathFor(currentPath);
-        final isDriveRoot =
-            _normalizedPath(currentPath) == _normalizedPath(driveRoot);
         await _runFolderRefresh(currentPath, RefreshPriority.visiblePage);
-        if (isDriveRoot) {
-          await _refreshImmediateFolderMetadata(currentPath);
-        }
+        await _refreshCurrentFolderMetadata(currentPath);
       }
     } on RefreshCancelled {
       // A closed tab no longer owns this refresh.
@@ -1914,56 +1912,59 @@ class StorageTabState extends ConsumerState<StorageTab>
     }
   }
 
-  Future<void> _refreshImmediateFolderMetadata(String rootPath) async {
+  Future<void> _refreshCurrentFolderMetadata(String folderPath) async {
     if (!mounted ||
-        _normalizedPath(_dir?.path ?? '') != _normalizedPath(rootPath)) {
+        _normalizedPath(_dir?.path ?? '') != _normalizedPath(folderPath)) {
       return;
     }
-    final visibleDirectories = _items.whereType<Directory>().toList();
-    for (final directory in visibleDirectories) {
-      final normalizedPath = _normalizedPath(directory.path);
+    final visibleItems = List<FileSystemEntity>.of(_items);
+    for (final item in visibleItems) {
+      final normalizedPath = _normalizedPath(item.path);
       _statCache.removeWhere(
         (path, _) => _normalizedPath(path) == normalizedPath,
       );
-      _itemCountCache.removeWhere(
-        (key, _) => _normalizedPath(_itemCountCachePath(key)) == normalizedPath,
-      );
+      if (item is Directory) {
+        _itemCountCache.removeWhere(
+          (key, _) =>
+              _normalizedPath(_itemCountCachePath(key)) == normalizedPath,
+        );
+      }
     }
 
     final settings = ref.read(appSettingsProvider);
     final refreshStats =
-        _detailsEnabled(settings) &&
-        settings.defaultViewMode != 'grid' &&
-        (settings.showModifiedTime || settings.showModifiedDate);
+        settings.showFileSize ||
+        (settings.defaultViewMode != 'grid' &&
+            (settings.showModifiedTime || settings.showModifiedDate));
     final refreshCounts = settings.showFolderItemCount;
-    Future<void> refreshMetadata(Directory directory) async {
+    Future<void> refreshMetadata(FileSystemEntity item) async {
       final requests = <Future<Object>>[];
-      if (refreshStats) requests.add(_statFor(directory));
-      if (refreshCounts) requests.add(_itemCountFor(directory, settings));
+      if (refreshStats) requests.add(_statFor(item));
+      if (refreshCounts && item is Directory) {
+        requests.add(_itemCountFor(item, settings));
+      }
       try {
         await Future.wait(requests);
       } catch (error) {
-        debugPrint(
-          'Could not refresh metadata for folder "${directory.path}": $error',
-        );
+        debugPrint('Could not refresh metadata for "${item.path}": $error');
       }
     }
 
     const metadataBatchSize = 8;
     for (
       var index = 0;
-      index < visibleDirectories.length;
+      index < visibleItems.length;
       index += metadataBatchSize
     ) {
       if (!mounted ||
-          _normalizedPath(_dir?.path ?? '') != _normalizedPath(rootPath)) {
+          _normalizedPath(_dir?.path ?? '') != _normalizedPath(folderPath)) {
         return;
       }
-      final batch = visibleDirectories.skip(index).take(metadataBatchSize);
+      final batch = visibleItems.skip(index).take(metadataBatchSize);
       await Future.wait(batch.map(refreshMetadata));
     }
     if (mounted &&
-        _normalizedPath(_dir?.path ?? '') == _normalizedPath(rootPath)) {
+        _normalizedPath(_dir?.path ?? '') == _normalizedPath(folderPath)) {
       _itemsRevision.value++;
     }
   }
@@ -4675,9 +4676,12 @@ class StorageTabState extends ConsumerState<StorageTab>
     required String title,
     required String label,
     required String help,
-  }) => showDialog<String>(
-    context: context,
-    builder: (_) => _BatchTextDialog(title: title, label: label, help: help),
+  }) => showNameEntryDialog(
+    context,
+    title: title,
+    fieldLabel: label,
+    actionLabel: 'Continue',
+    extensionNote: help,
   );
 
   Future<List<_BatchRenameCollision>> _findBatchRenameCollisions(
@@ -5395,12 +5399,15 @@ class StorageTabState extends ConsumerState<StorageTab>
           _displayItems.isNotEmpty &&
           _displayItems.every((item) => _selected.contains(item.path));
       final entries = <PopupMenuEntry<String>>[
+        if (_selected.length == 2)
+          const PopupMenuItem(value: 'compare', child: Text('Compare')),
         PopupMenuItem(
           value: 'select_all',
           child: Text(allItemsSelected ? 'Unselect All' : 'Select All'),
         ),
         if (_selectedCompressionItems().length == _selected.length)
           const PopupMenuItem(value: 'compress', child: Text('Compress')),
+        const PopupMenuItem(value: 'share', child: Text('Share')),
         const PopupMenuItem(value: 'rename', child: Text('Rename')),
         PopupMenuItem(
           value: 'copy',
@@ -5471,6 +5478,33 @@ class StorageTabState extends ConsumerState<StorageTab>
 
   void _handleMenu(String value) {
     switch (value) {
+      case 'compare':
+        final itemsByPath = {for (final item in _items) item.path: item};
+        final selectedItems = _selected
+            .map((path) => itemsByPath[path])
+            .whereType<FileSystemEntity>()
+            .toList(growable: false);
+        if (selectedItems.length != 2) {
+          _message('One or more selected items are no longer available.');
+          break;
+        }
+        final left = selectedItems[0];
+        final right = selectedItems[1];
+        if ((left is Directory) != (right is Directory) ||
+            left is! File && left is! Directory ||
+            right is! File && right is! Directory) {
+          _message('Select two files or two folders.');
+          break;
+        }
+        TabsManager.instance.openComparerTab(
+          left: left is Directory
+              ? ComparerSource.folder(left.path)
+              : ComparerSource.file(left.path),
+          right: right is Directory
+              ? ComparerSource.folder(right.path)
+              : ComparerSource.file(right.path),
+        );
+        break;
       case 'select':
         setState(() => _selectionMode = true);
         _message('Selection mode enabled');
@@ -5528,6 +5562,9 @@ class StorageTabState extends ConsumerState<StorageTab>
       case 'quick_access':
         _toggleSelectedQuickAccess();
         break;
+      case 'share':
+        unawaited(_shareSelectedFiles());
+        break;
       case 'delete':
         if (_hasSelectedPendingCopySource()) {
           _message('Cannot delete an item with a pending copy or move');
@@ -5573,6 +5610,41 @@ class StorageTabState extends ConsumerState<StorageTab>
         });
         _copySession.setSources(sources, cut: isCut);
         break;
+    }
+  }
+
+  Future<void> _shareSelectedFiles() async {
+    final selectedItems = _items
+        .where((item) => _selected.contains(item.path))
+        .toList(growable: false);
+    if (selectedItems.length != _selected.length) {
+      _message('Cannot share: one or more selected items are unavailable');
+      return;
+    }
+    if (selectedItems.any((item) => item is! File)) {
+      _message('Cannot share folders. Select files only.');
+      return;
+    }
+
+    try {
+      await ref
+          .read(shareRepositoryProvider)
+          .shareFiles(
+            selectedItems.cast<File>().map((file) => file.path).toList(),
+          );
+      if (!mounted) return;
+      setState(() {
+        _selected.clear();
+        _selectionMode = false;
+      });
+    } on PlatformException catch (error) {
+      if (mounted) {
+        _message(
+          'Could not share selected files: ${error.message ?? error.code}',
+        );
+      }
+    } catch (error) {
+      if (mounted) _message('Could not share selected files: $error');
     }
   }
 
@@ -6020,6 +6092,8 @@ class StorageTabState extends ConsumerState<StorageTab>
         useSavedDefaultApps: false,
         mimeTypeOverride: contentMimeType,
         allowSaveDefault: false,
+        returnToVideoTabAfterPlayback: false,
+        autoAdvanceOnCompletion: false,
       );
       return;
     }
@@ -6070,6 +6144,8 @@ class StorageTabState extends ConsumerState<StorageTab>
         playlist: playlist,
         currentIndex: playlist.indexWhere((entry) => entry.path == file.path),
         mimeTypeOverride: contentMimeType,
+        returnToVideoTabAfterPlayback: false,
+        autoAdvanceOnCompletion: false,
       );
       return;
     }
@@ -6107,6 +6183,8 @@ class StorageTabState extends ConsumerState<StorageTab>
             ref,
             path: file.path,
             name: _displayName(file.path),
+            returnToVideoTabAfterPlayback: false,
+            autoAdvanceOnCompletion: false,
           );
           return;
         }
@@ -6115,6 +6193,7 @@ class StorageTabState extends ConsumerState<StorageTab>
             ref,
             path: file.path,
             queuePaths: _audioQueuePathsFor(file.path),
+            initialMode: AudioPlayMode.singleTrack,
           );
           return;
         }
@@ -6484,6 +6563,7 @@ class StorageTabState extends ConsumerState<StorageTab>
         queuePaths: forceCategory
             ? [file.path]
             : _audioQueuePathsFor(file.path),
+        initialMode: AudioPlayMode.singleTrack,
         allowExtensionOverride: forceCategory,
       );
       return;
@@ -8771,60 +8851,6 @@ class _BreadcrumbTitleState extends State<_BreadcrumbTitle> {
       ),
     );
   }
-}
-
-class _BatchTextDialog extends StatefulWidget {
-  const _BatchTextDialog({
-    required this.title,
-    required this.label,
-    required this.help,
-  });
-
-  final String title;
-  final String label;
-  final String help;
-
-  @override
-  State<_BatchTextDialog> createState() => _BatchTextDialogState();
-}
-
-class _BatchTextDialogState extends State<_BatchTextDialog> {
-  final TextEditingController _controller = TextEditingController();
-
-  @override
-  void dispose() {
-    _controller.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) => AlertDialog(
-    title: Text(widget.title),
-    content: Column(
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text(widget.help),
-        const SizedBox(height: 12),
-        TextField(
-          controller: _controller,
-          autofocus: true,
-          decoration: InputDecoration(labelText: widget.label),
-          onSubmitted: (_) => Navigator.pop(context, _controller.text),
-        ),
-      ],
-    ),
-    actions: [
-      TextButton(
-        onPressed: () => Navigator.pop(context),
-        child: const Text('Cancel'),
-      ),
-      TextButton(
-        onPressed: () => Navigator.pop(context, _controller.text),
-        child: const Text('Continue'),
-      ),
-    ],
-  );
 }
 
 String _encodeCompressedCategoryDirectories(Map<String, Object?> value) =>

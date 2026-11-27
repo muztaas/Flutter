@@ -9,17 +9,20 @@ import '../../data/datasources/android/android_video_player_controller.dart';
 import '../filesystem/file_change_notifier.dart';
 import '../../domain/entities/file_type_category.dart';
 import '../../domain/entities/video_library_scan.dart';
+import '../../domain/entities/video_playlist.dart';
 import '../../domain/entities/video_path_properties.dart';
 import '../../domain/entities/video_file.dart';
 import '../../domain/entities/video_folder.dart';
 import '../../domain/entities/video_index_record.dart';
 import '../../domain/repositories/video_repository.dart';
 import '../../domain/repositories/video_player_repository.dart';
+import '../../domain/repositories/video_playlist_repository.dart';
 import '../../domain/usecases/scan_video_library.dart';
 import '../../domain/usecases/resolve_video_file.dart';
 import '../../domain/usecases/set_video_status.dart';
 import 'file_type_categories_provider.dart';
 import 'storage_providers.dart';
+import '../../data/datasources/android/android_video_playlist_repository.dart';
 
 final videoRepositoryProvider = Provider<VideoRepository>(
   (ref) => AndroidVideoRepository(),
@@ -35,6 +38,26 @@ final videoPlayerControllerProvider = Provider.autoDispose
 final videoInformationProvider = Provider<VideoInformationService>(
   (ref) => VideoInformationService(ref.watch(videoRepositoryProvider)),
 );
+
+final videoPlaylistRevisionProvider = StateProvider<int>((ref) => 0);
+
+final videoPlaylistRepositoryProvider = Provider<VideoPlaylistRepository>((
+  ref,
+) {
+  final repository = AndroidVideoPlaylistRepository(
+    ref.watch(storageRepositoryProvider),
+    onChanged: () {
+      ref.read(videoPlaylistRevisionProvider.notifier).state++;
+    },
+  );
+  ref.onDispose(() => unawaited(repository.dispose()));
+  return repository;
+});
+
+final videoPlaylistsProvider = FutureProvider<List<VideoPlaylist>>((ref) {
+  ref.watch(videoPlaylistRevisionProvider);
+  return ref.watch(videoPlaylistRepositoryProvider).list();
+});
 
 class VideoInformationService {
   const VideoInformationService(this._repository);
@@ -55,6 +78,9 @@ class VideoInformationService {
       _repository.synchronizeSnapshot(library);
 
   Future<void> markPlayed(VideoFile video) => _repository.markPlayed(video);
+
+  Future<void> markPlaybackCompleted(VideoFile video) =>
+      _repository.markPlaybackCompleted(video);
 
   Future<Duration> getResumePosition(VideoFile video) =>
       _repository.getResumePosition(video);
@@ -140,6 +166,7 @@ final setVideoStatusProvider = Provider<SetVideoStatus>(
 );
 
 final videoStatusRefreshProvider = StateProvider<int>((ref) => 0);
+final videoPlayerSettingsRequestProvider = StateProvider<int>((ref) => 0);
 
 final videoStatusRecordsProvider = FutureProvider.autoDispose
     .family<Map<String, VideoIndexRecord>, String>((ref, sessionId) async {
@@ -152,6 +179,51 @@ final videoStatusRecordsProvider = FutureProvider.autoDispose
           .watch(videoInformationProvider)
           .getCachedRecords(library.videos);
     });
+
+enum VideoResumeMode { yes, no, askAtVideoStartup }
+
+enum VideoScrubberColor { blue, red }
+
+enum VideoListPlaybackBehavior { keepList, removePlayed }
+
+enum VideoPlaylistEndBehavior {
+  usePlayerSettings,
+  playNextAutomatically,
+  pauseAtCurrentEnd,
+  pauseAtNextStart,
+}
+
+const List<int> videoHorizontalSwipeSeekOptions = [
+  2,
+  5,
+  10,
+  15,
+  20,
+  30,
+  45,
+  60,
+  90,
+  120,
+  150,
+  180,
+  240,
+  300,
+  360,
+  420,
+  480,
+  540,
+  600,
+];
+const List<double> videoPlaybackSpeedOptions = [
+  0.25,
+  0.5,
+  0.75,
+  1,
+  1.25,
+  1.5,
+  1.75,
+  2,
+];
 
 class VideoPageSettings {
   const VideoPageSettings({
@@ -171,10 +243,20 @@ class VideoPageSettings {
     this.showDate = false,
     this.scrollLongNames = true,
     this.nameCharacterLimit = 1000,
+    this.scrubberColor = VideoScrubberColor.blue,
     this.displayLengthOverThumbnail = true,
     this.showHiddenFilesAndFolders = false,
     this.recognizeNomedia = true,
-    this.returnToVideosAfterPlaying = true,
+    this.returnToVideoListAfterPlaying = true,
+    this.startVideoOnOpening = true,
+    this.allowBackgroundAudio = false,
+    this.playNextVideoAutomatically = false,
+    this.playlistEndBehavior = VideoPlaylistEndBehavior.usePlayerSettings,
+    this.listPlaybackBehavior = VideoListPlaybackBehavior.keepList,
+    this.askToSavePlaylistWhenEndsOrClosed = false,
+    this.resumeMode = VideoResumeMode.yes,
+    this.horizontalSwipeSeekSeconds = 60,
+    this.longPressPlaybackSpeed = 2,
     this.showPathBar = true,
   });
 
@@ -194,10 +276,20 @@ class VideoPageSettings {
   final bool showDate;
   final bool scrollLongNames;
   final int nameCharacterLimit;
+  final VideoScrubberColor scrubberColor;
   final bool displayLengthOverThumbnail;
   final bool showHiddenFilesAndFolders;
   final bool recognizeNomedia;
-  final bool returnToVideosAfterPlaying;
+  final bool returnToVideoListAfterPlaying;
+  final bool startVideoOnOpening;
+  final bool allowBackgroundAudio;
+  final bool playNextVideoAutomatically;
+  final VideoPlaylistEndBehavior playlistEndBehavior;
+  final VideoListPlaybackBehavior listPlaybackBehavior;
+  final bool askToSavePlaylistWhenEndsOrClosed;
+  final VideoResumeMode resumeMode;
+  final int horizontalSwipeSeekSeconds;
+  final double longPressPlaybackSpeed;
   final bool showPathBar;
 
   VideoPageSettings copyWith({
@@ -217,10 +309,20 @@ class VideoPageSettings {
     bool? showDate,
     bool? scrollLongNames,
     int? nameCharacterLimit,
+    VideoScrubberColor? scrubberColor,
     bool? displayLengthOverThumbnail,
     bool? showHiddenFilesAndFolders,
     bool? recognizeNomedia,
-    bool? returnToVideosAfterPlaying,
+    bool? returnToVideoListAfterPlaying,
+    bool? startVideoOnOpening,
+    bool? allowBackgroundAudio,
+    bool? playNextVideoAutomatically,
+    VideoPlaylistEndBehavior? playlistEndBehavior,
+    VideoListPlaybackBehavior? listPlaybackBehavior,
+    bool? askToSavePlaylistWhenEndsOrClosed,
+    VideoResumeMode? resumeMode,
+    int? horizontalSwipeSeekSeconds,
+    double? longPressPlaybackSpeed,
     bool? showPathBar,
   }) => VideoPageSettings(
     viewMode: viewMode ?? this.viewMode,
@@ -239,13 +341,28 @@ class VideoPageSettings {
     showDate: showDate ?? this.showDate,
     scrollLongNames: scrollLongNames ?? this.scrollLongNames,
     nameCharacterLimit: nameCharacterLimit ?? this.nameCharacterLimit,
+    scrubberColor: scrubberColor ?? this.scrubberColor,
     displayLengthOverThumbnail:
         displayLengthOverThumbnail ?? this.displayLengthOverThumbnail,
     showHiddenFilesAndFolders:
         showHiddenFilesAndFolders ?? this.showHiddenFilesAndFolders,
     recognizeNomedia: recognizeNomedia ?? this.recognizeNomedia,
-    returnToVideosAfterPlaying:
-        returnToVideosAfterPlaying ?? this.returnToVideosAfterPlaying,
+    returnToVideoListAfterPlaying:
+        returnToVideoListAfterPlaying ?? this.returnToVideoListAfterPlaying,
+    startVideoOnOpening: startVideoOnOpening ?? this.startVideoOnOpening,
+    allowBackgroundAudio: allowBackgroundAudio ?? this.allowBackgroundAudio,
+    playNextVideoAutomatically:
+        playNextVideoAutomatically ?? this.playNextVideoAutomatically,
+    playlistEndBehavior: playlistEndBehavior ?? this.playlistEndBehavior,
+    listPlaybackBehavior: listPlaybackBehavior ?? this.listPlaybackBehavior,
+    askToSavePlaylistWhenEndsOrClosed:
+        askToSavePlaylistWhenEndsOrClosed ??
+        this.askToSavePlaylistWhenEndsOrClosed,
+    resumeMode: resumeMode ?? this.resumeMode,
+    horizontalSwipeSeekSeconds:
+        horizontalSwipeSeekSeconds ?? this.horizontalSwipeSeekSeconds,
+    longPressPlaybackSpeed:
+        longPressPlaybackSpeed ?? this.longPressPlaybackSpeed,
     showPathBar: showPathBar ?? this.showPathBar,
   );
 
@@ -262,12 +379,22 @@ class VideoPageSettings {
       'frameRate',
       'type',
     };
-    const nameLimits = {1000, 250, 120, 100, 50};
+    const nameLimits = {1000, 250, 200, 150, 125, 100, 75, 50};
     final viewMode = preferences.getString('video.viewMode') ?? 'folders';
     final layout = preferences.getString('video.layout') ?? 'list';
     final sortField = preferences.getString('video.sortField') ?? 'title';
     final nameCharacterLimit =
         preferences.getInt('video.nameCharacterLimit') ?? 1000;
+    final scrubberColor = switch (preferences.getString(
+      'video.player.scrubberColor',
+    )) {
+      'red' => VideoScrubberColor.red,
+      _ => VideoScrubberColor.blue,
+    };
+    final horizontalSwipeSeekSeconds =
+        preferences.getInt('video.player.horizontalSwipeSeekSeconds') ?? 60;
+    final longPressPlaybackSpeed =
+        preferences.getDouble('video.player.longPressPlaybackSpeed') ?? 2;
     return VideoPageSettings(
       viewMode: {'folders', 'allFolders', 'files'}.contains(viewMode)
           ? viewMode
@@ -290,6 +417,7 @@ class VideoPageSettings {
       nameCharacterLimit: nameLimits.contains(nameCharacterLimit)
           ? nameCharacterLimit
           : 1000,
+      scrubberColor: scrubberColor,
       displayLengthOverThumbnail:
           preferences.getBool('video.advanced.displayLengthOverThumbnail') ??
           true,
@@ -298,9 +426,50 @@ class VideoPageSettings {
           false,
       recognizeNomedia:
           preferences.getBool('video.advanced.recognizeNomedia') ?? true,
-      returnToVideosAfterPlaying:
+      returnToVideoListAfterPlaying:
+          preferences.getBool('video.player.returnToVideoListAfterPlaying') ??
           preferences.getBool('video.advanced.returnToVideosAfterPlaying') ??
           true,
+      startVideoOnOpening:
+          preferences.getBool('video.player.startVideoOnOpening') ?? true,
+      allowBackgroundAudio:
+          preferences.getBool('video.player.allowBackgroundAudio') ?? false,
+      playNextVideoAutomatically:
+          preferences.getBool('video.player.playNextVideoAutomatically') ??
+          false,
+      playlistEndBehavior: switch (preferences.getString(
+        'video.player.playlistEndBehavior',
+      )) {
+        'playNextAutomatically' =>
+          VideoPlaylistEndBehavior.playNextAutomatically,
+        'pauseAtCurrentEnd' => VideoPlaylistEndBehavior.pauseAtCurrentEnd,
+        'pauseAtNextStart' => VideoPlaylistEndBehavior.pauseAtNextStart,
+        _ => VideoPlaylistEndBehavior.usePlayerSettings,
+      },
+      listPlaybackBehavior: switch (preferences.getString(
+        'video.player.listPlaybackBehavior',
+      )) {
+        'removePlayed' => VideoListPlaybackBehavior.removePlayed,
+        _ => VideoListPlaybackBehavior.keepList,
+      },
+      askToSavePlaylistWhenEndsOrClosed:
+          preferences.getBool(
+            'video.player.askToSavePlaylistWhenEndsOrClosed',
+          ) ??
+          false,
+      resumeMode: switch (preferences.getString('video.player.resumeMode')) {
+        'no' => VideoResumeMode.no,
+        'askAtVideoStartup' => VideoResumeMode.askAtVideoStartup,
+        _ => VideoResumeMode.yes,
+      },
+      horizontalSwipeSeekSeconds:
+          videoHorizontalSwipeSeekOptions.contains(horizontalSwipeSeekSeconds)
+          ? horizontalSwipeSeekSeconds
+          : 60,
+      longPressPlaybackSpeed:
+          videoPlaybackSpeedOptions.contains(longPressPlaybackSpeed)
+          ? longPressPlaybackSpeed
+          : 2,
       showPathBar: preferences.getBool('video.advanced.showPathBar') ?? true,
     );
   }
@@ -400,6 +569,14 @@ class VideoPageSettingsController extends StateNotifier<VideoPageSettings> {
         preferences.setInt('video.nameCharacterLimit', next.nameCharacterLimit),
       );
     }
+    if (previous.scrubberColor != next.scrubberColor) {
+      writes.add(
+        preferences.setString(
+          'video.player.scrubberColor',
+          next.scrubberColor.name,
+        ),
+      );
+    }
     if (previous.displayLengthOverThumbnail !=
         next.displayLengthOverThumbnail) {
       writes.add(
@@ -425,12 +602,84 @@ class VideoPageSettingsController extends StateNotifier<VideoPageSettings> {
         ),
       );
     }
-    if (previous.returnToVideosAfterPlaying !=
-        next.returnToVideosAfterPlaying) {
+    if (previous.returnToVideoListAfterPlaying !=
+        next.returnToVideoListAfterPlaying) {
       writes.add(
         preferences.setBool(
-          'video.advanced.returnToVideosAfterPlaying',
-          next.returnToVideosAfterPlaying,
+          'video.player.returnToVideoListAfterPlaying',
+          next.returnToVideoListAfterPlaying,
+        ),
+      );
+    }
+    if (previous.startVideoOnOpening != next.startVideoOnOpening) {
+      writes.add(
+        preferences.setBool(
+          'video.player.startVideoOnOpening',
+          next.startVideoOnOpening,
+        ),
+      );
+    }
+    if (previous.allowBackgroundAudio != next.allowBackgroundAudio) {
+      writes.add(
+        preferences.setBool(
+          'video.player.allowBackgroundAudio',
+          next.allowBackgroundAudio,
+        ),
+      );
+    }
+    if (previous.playNextVideoAutomatically !=
+        next.playNextVideoAutomatically) {
+      writes.add(
+        preferences.setBool(
+          'video.player.playNextVideoAutomatically',
+          next.playNextVideoAutomatically,
+        ),
+      );
+    }
+    if (previous.playlistEndBehavior != next.playlistEndBehavior) {
+      writes.add(
+        preferences.setString(
+          'video.player.playlistEndBehavior',
+          next.playlistEndBehavior.name,
+        ),
+      );
+    }
+    if (previous.listPlaybackBehavior != next.listPlaybackBehavior) {
+      writes.add(
+        preferences.setString(
+          'video.player.listPlaybackBehavior',
+          next.listPlaybackBehavior.name,
+        ),
+      );
+    }
+    if (previous.askToSavePlaylistWhenEndsOrClosed !=
+        next.askToSavePlaylistWhenEndsOrClosed) {
+      writes.add(
+        preferences.setBool(
+          'video.player.askToSavePlaylistWhenEndsOrClosed',
+          next.askToSavePlaylistWhenEndsOrClosed,
+        ),
+      );
+    }
+    if (previous.resumeMode != next.resumeMode) {
+      writes.add(
+        preferences.setString('video.player.resumeMode', next.resumeMode.name),
+      );
+    }
+    if (previous.horizontalSwipeSeekSeconds !=
+        next.horizontalSwipeSeekSeconds) {
+      writes.add(
+        preferences.setInt(
+          'video.player.horizontalSwipeSeekSeconds',
+          next.horizontalSwipeSeekSeconds,
+        ),
+      );
+    }
+    if (previous.longPressPlaybackSpeed != next.longPressPlaybackSpeed) {
+      writes.add(
+        preferences.setDouble(
+          'video.player.longPressPlaybackSpeed',
+          next.longPressPlaybackSpeed,
         ),
       );
     }
@@ -660,10 +909,10 @@ class VideoTabController extends StateNotifier<VideoLibraryTabState> {
     List<VideoFolder> existing,
   ) async {
     final timer = Stopwatch()..start();
-    final folders = await compute(
-      _buildFoldersForVideos,
-      (videos: videos, existing: existing),
-    );
+    final folders = await compute(_buildFoldersForVideos, (
+      videos: videos,
+      existing: existing,
+    ));
     if (kDebugMode) {
       debugPrint(
         'Video folder tree build: ${timer.elapsedMicroseconds}us '
@@ -782,10 +1031,10 @@ class VideoTabController extends StateNotifier<VideoLibraryTabState> {
       final previousLibrary = liveState.library;
       final libraryChanged = previousLibrary == null
           ? true
-          : !await compute(
-              _sameVideoLibrary,
-              (left: previousLibrary, right: library),
-            );
+          : !await compute(_sameVideoLibrary, (
+              left: previousLibrary,
+              right: library,
+            ));
       state = state.copyWith(
         library: libraryChanged ? library : previousLibrary,
         folderPath: restorePath,
@@ -870,7 +1119,9 @@ bool _sameVideoLibrary(
       left.folders.length != right.folders.length) {
     return false;
   }
-  final rightVideos = {for (final video in right.videos) video.relativePath: video};
+  final rightVideos = {
+    for (final video in right.videos) video.relativePath: video,
+  };
   for (final video in left.videos) {
     final other = rightVideos[video.relativePath];
     if (other == null ||

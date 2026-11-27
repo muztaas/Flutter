@@ -12,3 +12,11 @@ final imageEditorRepositoryProvider = Provider<ImageEditorRepository>(
 final imageRepositoryProvider = Provider<ImageRepository>(
   (ref) => AndroidImageRepository(),
 );
+
+final activeImageCropEditorsProvider = StateProvider<Set<Object>>(
+  (ref) => <Object>{},
+);
+
+final activeImageEditorsProvider = StateProvider<Set<Object>>(
+  (ref) => <Object>{},
+);

@@ -305,10 +305,11 @@ class AndroidVideoRepository
     final support = await getApplicationSupportDirectory();
     final path = '${support.path}${Platform.pathSeparator}video-library.json';
     final temporaryPath = '$path.tmp';
-    await compute(
-      _writeVideoLibrarySnapshot,
-      (path: path, temporaryPath: temporaryPath, videos: library.videos),
-    );
+    await compute(_writeVideoLibrarySnapshot, (
+      path: path,
+      temporaryPath: temporaryPath,
+      videos: library.videos,
+    ));
   }
 
   @override
@@ -357,6 +358,13 @@ class AndroidVideoRepository
             status: status,
             clearPlayedAt:
                 status == VideoStatus.none || status == VideoStatus.newVideo,
+            playbackCompleted: switch (status) {
+              VideoStatus.finished => true,
+              VideoStatus.inProgress => false,
+              _ => null,
+            },
+            clearPlaybackCompleted:
+                status == VideoStatus.none || status == VideoStatus.newVideo,
           );
         }
       }
@@ -367,7 +375,10 @@ class AndroidVideoRepository
     );
   }
 
-  Future<void> _markLastPlayed(String key) async {
+  Future<void> _markLastPlayed(
+    String key, {
+    bool playbackStarted = false,
+  }) async {
     _promotePlayedRecord(key);
     final existing = _index[key] ?? const VideoIndexRecord();
     final currentMillis = DateTime.now().millisecondsSinceEpoch;
@@ -384,13 +395,19 @@ class AndroidVideoRepository
       status: VideoStatus.lastPlayed,
       playedAt: playedAt,
       playCount: existing.playCount + 1,
+      playbackCompleted: playbackStarted ? false : existing.playbackCompleted,
     );
   }
 
   void _promotePlayedRecord(String key) {
     for (final entry in _index.entries.toList()) {
       if (entry.value.status == VideoStatus.lastPlayed && entry.key != key) {
-        _index[entry.key] = entry.value.copyWith(status: VideoStatus.finished);
+        final previousStatus = entry.value.playbackCompleted == true
+            ? VideoStatus.finished
+            : entry.value.resumePositionMilliseconds > 0
+            ? VideoStatus.inProgress
+            : VideoStatus.none;
+        _index[entry.key] = entry.value.copyWith(status: previousStatus);
       }
     }
     final existing = _index[key] ?? const VideoIndexRecord();
@@ -400,7 +417,16 @@ class AndroidVideoRepository
   @override
   Future<void> markPlayed(VideoFile video) async {
     await _loadIndex();
-    await _markLastPlayed(_cacheKey(video));
+    await _markLastPlayed(_cacheKey(video), playbackStarted: true);
+    await _persistIndex();
+  }
+
+  @override
+  Future<void> markPlaybackCompleted(VideoFile video) async {
+    await _loadIndex();
+    final key = _cacheKey(video);
+    final existing = _index[key] ?? const VideoIndexRecord();
+    _index[key] = existing.copyWith(playbackCompleted: true);
     await _persistIndex();
   }
 
@@ -777,7 +803,7 @@ class AndroidVideoRepository
     required int width,
     required int height,
   }) async {
-    final key = '${_cacheKey(video)}-${width}x$height';
+    final key = '${_cacheKey(video)}-frame2-${width}x$height';
     final memoryHit = _memoryThumbnails.remove(key);
     if (memoryHit != null) {
       _memoryThumbnails[key] = memoryHit;
@@ -1078,7 +1104,9 @@ List<VideoFile>? _readVideoLibrarySnapshot(
   return decoded
       .map((item) {
         if (item is! Map) {
-          throw const FormatException('A saved video library entry is invalid.');
+          throw const FormatException(
+            'A saved video library entry is invalid.',
+          );
         }
         return Map<String, Object?>.from(item);
       })

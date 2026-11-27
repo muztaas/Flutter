@@ -16,6 +16,7 @@ class ImageFilePreview extends ConsumerStatefulWidget {
     required this.loadingBuilder,
     required this.errorBuilder,
     this.decodeWidth,
+    this.loadFullResolution = false,
   });
 
   final String path;
@@ -23,6 +24,7 @@ class ImageFilePreview extends ConsumerStatefulWidget {
   final WidgetBuilder loadingBuilder;
   final ImageErrorWidgetBuilder errorBuilder;
   final int? decodeWidth;
+  final bool loadFullResolution;
 
   @override
   ConsumerState<ImageFilePreview> createState() => _ImageFilePreviewState();
@@ -53,12 +55,15 @@ class _ImageFilePreviewState extends ConsumerState<ImageFilePreview> {
   void dispose() {
     final bytes = _loadedBytes;
     if (bytes != null && !ImageFileTypes.isSvgPath(widget.path)) {
-      final provider = ResizeImage.resizeIfNeeded(
+      final baseProvider = ResizeImage.resizeIfNeeded(
         widget.decodeWidth,
         null,
         MemoryImage(bytes),
       );
-      unawaited(provider.evict().then<void>((_) {}));
+      unawaited(baseProvider.evict().then<void>((_) {}));
+      if (widget.loadFullResolution) {
+        unawaited(MemoryImage(bytes).evict().then<void>((_) {}));
+      }
     }
     super.dispose();
   }
@@ -79,18 +84,41 @@ class _ImageFilePreviewState extends ConsumerState<ImageFilePreview> {
         if (bytes == null) return widget.loadingBuilder(context);
         _loadedBytes = bytes;
 
-        return ImageFileTypes.isSvgPath(widget.path)
-            ? SvgPicture.memory(
-                bytes,
-                fit: widget.fit,
-                errorBuilder: widget.errorBuilder,
-              )
-            : Image.memory(
-                bytes,
-                fit: widget.fit,
-                cacheWidth: widget.decodeWidth,
-                errorBuilder: widget.errorBuilder,
-              );
+        if (ImageFileTypes.isSvgPath(widget.path)) {
+          return SvgPicture.memory(
+            bytes,
+            fit: widget.fit,
+            errorBuilder: widget.errorBuilder,
+          );
+        }
+
+        final preview = Image.memory(
+          bytes,
+          fit: widget.fit,
+          cacheWidth: widget.decodeWidth,
+          errorBuilder: widget.errorBuilder,
+        );
+        if (!widget.loadFullResolution || widget.decodeWidth == null) {
+          return preview;
+        }
+
+        return Stack(
+          fit: StackFit.expand,
+          children: [
+            preview,
+            Image.memory(
+              bytes,
+              fit: widget.fit,
+              frameBuilder: (context, child, frame, wasSynchronouslyLoaded) {
+                if (frame == null && !wasSynchronouslyLoaded) {
+                  return const SizedBox.expand();
+                }
+                return child;
+              },
+              errorBuilder: widget.errorBuilder,
+            ),
+          ],
+        );
       },
     );
   }

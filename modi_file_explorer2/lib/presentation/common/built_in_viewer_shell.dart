@@ -12,6 +12,7 @@ class BuiltInViewerShell extends StatefulWidget {
     required this.isChromeHidden,
     required this.onChromeHiddenChanged,
     required this.onOpenWithAnother,
+    this.showOpenWithAnother = true,
     this.actions = const [],
     this.notShownFeatures = const [],
     this.notShownFeaturesProvider,
@@ -23,6 +24,7 @@ class BuiltInViewerShell extends StatefulWidget {
   final bool isChromeHidden;
   final ValueChanged<bool> onChromeHiddenChanged;
   final VoidCallback onOpenWithAnother;
+  final bool showOpenWithAnother;
   final List<Widget> actions;
   final List<String> notShownFeatures;
   final List<String> Function()? notShownFeaturesProvider;
@@ -149,11 +151,12 @@ class _BuiltInViewerShellState extends State<BuiltInViewerShell> {
                       onTap: _showReport,
                       onDismiss: () => setState(() => _reportDismissed = true),
                     ),
-                  IconButton(
-                    tooltip: 'Open with another app',
-                    onPressed: widget.onOpenWithAnother,
-                    icon: const Icon(Icons.open_in_new),
-                  ),
+                  if (widget.showOpenWithAnother)
+                    IconButton(
+                      tooltip: 'Open with another app',
+                      onPressed: widget.onOpenWithAnother,
+                      icon: const Icon(Icons.open_in_new),
+                    ),
                   IconButton(
                     tooltip: widget.isChromeHidden
                         ? 'Show viewer controls'

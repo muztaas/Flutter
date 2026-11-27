@@ -27,6 +27,7 @@ class VideoIndexRecord {
     this.playedAt,
     this.playCount = 0,
     this.resumePositionMilliseconds = 0,
+    this.playbackCompleted,
   });
 
   final VideoInformation? information;
@@ -34,6 +35,7 @@ class VideoIndexRecord {
   final DateTime? playedAt;
   final int playCount;
   final int resumePositionMilliseconds;
+  final bool? playbackCompleted;
 
   Map<String, Object?> toJson() => {
     'information': information?.toJson(),
@@ -41,6 +43,7 @@ class VideoIndexRecord {
     'playedAt': playedAt?.millisecondsSinceEpoch,
     'playCount': playCount,
     'resumePositionMilliseconds': resumePositionMilliseconds,
+    'playbackCompleted': playbackCompleted,
   };
 
   factory VideoIndexRecord.fromJson(Map<String, Object?> json) =>
@@ -57,6 +60,7 @@ class VideoIndexRecord {
         playCount: json['playCount'] as int? ?? 0,
         resumePositionMilliseconds:
             json['resumePositionMilliseconds'] as int? ?? 0,
+        playbackCompleted: json['playbackCompleted'] as bool?,
       );
 
   VideoIndexRecord copyWith({
@@ -66,6 +70,8 @@ class VideoIndexRecord {
     bool clearPlayedAt = false,
     int? playCount,
     int? resumePositionMilliseconds,
+    bool? playbackCompleted,
+    bool clearPlaybackCompleted = false,
   }) => VideoIndexRecord(
     information: information ?? this.information,
     status: status ?? this.status,
@@ -73,5 +79,8 @@ class VideoIndexRecord {
     playCount: playCount ?? this.playCount,
     resumePositionMilliseconds:
         resumePositionMilliseconds ?? this.resumePositionMilliseconds,
+    playbackCompleted: clearPlaybackCompleted
+        ? null
+        : playbackCompleted ?? this.playbackCompleted,
   );
 }

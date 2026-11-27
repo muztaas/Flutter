@@ -14,6 +14,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../settings/settings_panel.dart';
 import '../../core/providers/settings_provider.dart';
 import '../../core/providers/search_provider.dart';
+import '../../core/providers/image_providers.dart';
 import '../../core/providers/pdf_reading_progress_provider.dart';
 import '../../core/filesystem/file_change_notifier.dart';
 import '../../core/providers/storage_providers.dart';
@@ -126,7 +127,10 @@ class _TopLevelShellState extends State<TopLevelShell>
       );
       final restoredActiveTabId = tabs.tabs[tabs.selectedIndex].id;
       for (final page in orderStartupPages(settings.alwaysOpenTabs, devices)) {
-        await tabs.openStartupPage(page);
+        await tabs.openStartupPage(
+          page,
+          skipIfCoveredByOpenStorageTab: true,
+        );
       }
       if (settings.defaultStartupTab != 'default') {
         await tabs.openStartupPage(settings.defaultStartupTab);
@@ -208,6 +212,7 @@ class _TopLevelShellState extends State<TopLevelShell>
   bool _canSearch(TabEntry tab) =>
       tab.id == 'home' ||
       tab.isVideoPage ||
+      tab.isAudioPage ||
       (!tab.isImageViewer && tab.storagePath != null);
 
   void _onFileChanges(FileChangeEvent event) {
@@ -381,6 +386,9 @@ class _TopLevelShellState extends State<TopLevelShell>
         final closeIconSize = (16 + fontOffset - 1) * 1.2;
         final closeButtonSize = (24 + (fontOffset - 1) * 2) * 1.2;
         final open = ref.watch(settingsPanelProvider);
+        final imageEditorOpen = ref
+            .watch(activeImageEditorsProvider)
+            .isNotEmpty;
         final searchOpen =
             _canSearch(selectedTab) &&
             ref.watch(fileSearchProvider(selectedTab.sessionId)).isOpen;
@@ -692,6 +700,9 @@ class _TopLevelShellState extends State<TopLevelShell>
                                                 child: ReorderableListView.builder(
                                                   scrollDirection:
                                                       Axis.horizontal,
+                                                  physics: imageEditorOpen
+                                                      ? const NeverScrollableScrollPhysics()
+                                                      : null,
                                                   padding: EdgeInsets.zero,
                                                   buildDefaultDragHandles:
                                                       false,
@@ -753,7 +764,10 @@ class _TopLevelShellState extends State<TopLevelShell>
                     ).bottom;
                     final media = MediaQuery.of(context);
                     final edgeSwipeEnabled =
-                        !searchOpen && !selectedTab.isFullscreen;
+                        !searchOpen &&
+                        !selectedTab.isFullscreen &&
+                        (!selectedTab.isImageViewer ||
+                            ref.watch(activeImageCropEditorsProvider).isEmpty);
                     void handlePointerDown(PointerDownEvent event) {
                       if (!edgeSwipeEnabled ||
                           open ||
@@ -853,6 +867,7 @@ class _TopLevelShellState extends State<TopLevelShell>
                               controller: tabs.pageController,
                               physics:
                                   _edgeSwipePointer != null ||
+                                      imageEditorOpen ||
                                       (selectedTab.isImageViewer &&
                                           selectedTab.isImageZoomed) ||
                                       (selectedTab.isPdfViewer &&

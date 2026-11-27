@@ -403,7 +403,8 @@ private class DocxDocument private constructor(
 		var pageBreakBefore = false
 		var spaceBefore: Double? = null
 		var spaceAfter: Double? = null
-		var lineHeight: Double? = null
+		var lineHeightValue: String? = null
+		var lineHeightRule: String? = null
 		var indentLeft: Double? = null
 		var indentRight: Double? = null
 		var hangingIndent: Double? = null
@@ -437,8 +438,9 @@ private class DocxDocument private constructor(
 										?.toLongOrNull()?.let(::twipsToPixels)
 									spaceAfter = parser.getAttributeValue(WORD_NS, "after")
 										?.toLongOrNull()?.let(::twipsToPixels)
-									lineHeight = parser.getAttributeValue(WORD_NS, "line")
-										?.toDoubleOrNull()?.div(240.0)?.coerceIn(0.8, 3.0)
+									lineHeightValue = parser.getAttributeValue(WORD_NS, "line")
+									lineHeightRule =
+										parser.getAttributeValue(WORD_NS, "lineRule")
 								}
 								"bottom" -> {
 									val borderStyle = parser.getAttributeValue(WORD_NS, "val")
@@ -532,7 +534,14 @@ private class DocxDocument private constructor(
 					"listHangingIndent" to list?.hangingIndent,
 					"spaceBefore" to (spaceBefore ?: style?.get("spaceBefore")),
 					"spaceAfter" to (spaceAfter ?: style?.get("spaceAfter")),
-					"lineHeight" to (lineHeight ?: style?.get("lineHeight")),
+					"lineHeight" to (
+						wordLineHeight(
+							lineHeightValue,
+							lineHeightRule,
+							style?.get("fontSize") as? Double
+								?: documentDefaults["r.fontSize"] as? Double,
+						) ?: style?.get("lineHeight")
+					),
 					"paragraphBackground" to (
 						paragraphBackground ?: style?.get("paragraphBackground")
 					),
@@ -1392,7 +1401,8 @@ private class DocxDocument private constructor(
 				var outlineLevel: Int? = null
 				var spaceBefore: Double? = null
 				var spaceAfter: Double? = null
-				var lineHeight: Double? = null
+				var lineHeightValue: String? = null
+				var lineHeightRule: String? = null
 				var indentLeft: Double? = null
 				var indentRight: Double? = null
 				var hangingIndent: Double? = null
@@ -1457,8 +1467,8 @@ private class DocxDocument private constructor(
 								?.toLongOrNull()?.let(::twipsToPixels)
 							spaceAfter = xml.getAttributeValue(WORD_NS, "after")
 								?.toLongOrNull()?.let(::twipsToPixels)
-							lineHeight = xml.getAttributeValue(WORD_NS, "line")
-								?.toDoubleOrNull()?.div(240.0)?.coerceIn(0.8, 3.0)
+							lineHeightValue = xml.getAttributeValue(WORD_NS, "line")
+							lineHeightRule = xml.getAttributeValue(WORD_NS, "lineRule")
 						}
 						"ind" -> {
 							indentLeft = xml.getAttributeValue(WORD_NS, "left")
@@ -1490,7 +1500,11 @@ private class DocxDocument private constructor(
 					"outlineLevel" to outlineLevel,
 					"spaceBefore" to spaceBefore,
 					"spaceAfter" to spaceAfter,
-					"lineHeight" to lineHeight,
+					"lineHeight" to wordLineHeight(
+						lineHeightValue,
+						lineHeightRule,
+						fontSize ?: documentDefaults["r.fontSize"] as? Double,
+					),
 					"indentLeft" to indentLeft,
 					"indentRight" to indentRight,
 					"hangingIndent" to hangingIndent,
@@ -1553,8 +1567,11 @@ private class DocxDocument private constructor(
 										xml.getAttributeValue(WORD_NS, "after")
 											?.toLongOrNull()?.let(::twipsToPixels)
 									documentDefaults["p.lineHeight"] =
-										xml.getAttributeValue(WORD_NS, "line")
-											?.toDoubleOrNull()?.div(240.0)?.coerceIn(0.8, 3.0)
+										wordLineHeight(
+											xml.getAttributeValue(WORD_NS, "line"),
+											xml.getAttributeValue(WORD_NS, "lineRule"),
+											documentDefaults["r.fontSize"] as? Double,
+										)
 								}
 								"ind" -> {
 									documentDefaults["p.indentLeft"] =
@@ -1652,7 +1669,6 @@ private class DocxDocument private constructor(
 	): Map<String, Any?>? {
 		if (id == null) return documentDefaults.filterKeys { !it.startsWith("r.") }
 			.mapKeys { it.key.removePrefix("p.") }
-		if (!seen.add(id)) return null
 		resolvedStyleCache[id]?.let { return it }
 		if (!seen.add(id)) return null
 		val style = styles[id] ?: return null
@@ -2170,6 +2186,26 @@ private class DocxDocument private constructor(
 
 private fun twipsToPixels(value: Long): Double =
 	OoxmlUnits.pointsToPixels(OoxmlUnits.twipsToPoints(value))
+
+private fun wordLineHeight(
+	value: String?,
+	rule: String?,
+	fontSizePoints: Double?,
+): Double? {
+	val line = value?.toDoubleOrNull()?.takeIf { it > 0 } ?: return null
+	return when (rule ?: "auto") {
+		"auto" -> (line / 240.0).coerceIn(0.8, 4.0)
+		"exact" -> {
+			val fontSize = fontSizePoints?.takeIf { it > 0 } ?: 11.0
+			(line / (20.0 * fontSize)).coerceIn(0.8, 4.0)
+		}
+		"atLeast" -> {
+			val fontSize = fontSizePoints?.takeIf { it > 0 } ?: 11.0
+			maxOf(1.0, line / (20.0 * fontSize)).coerceAtMost(4.0)
+		}
+		else -> (line / 240.0).coerceIn(0.8, 4.0)
+	}
+}
 
 private fun parseColor(value: String?): Int? {
 	if (value.isNullOrBlank() || value == "auto") return null

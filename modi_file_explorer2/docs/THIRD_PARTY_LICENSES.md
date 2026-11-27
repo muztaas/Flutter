@@ -4,6 +4,12 @@ This inventory covers built-in media and PDF viewer dependencies added to the
 Android application. Versions are those selected by the Android release
 runtime dependency graph unless noted otherwise.
 
+## Comparer SHA-256
+
+| Component | Version | License | Purpose / release payload |
+| --- | --- | --- | --- |
+| crypto | 3.0.8 | MIT | Pure-Dart streaming SHA-256; no native binaries; estimated 20–50 KB of release code |
+
 | Component | Version | License | Purpose |
 | --- | --- | --- | --- |
 | AndroidX Media3 ExoPlayer | 1.9.2 | Apache-2.0 | Local audio and video playback through Android's media framework |

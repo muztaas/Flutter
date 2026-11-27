@@ -8,7 +8,6 @@ import '../../core/providers/file_type_categories_provider.dart';
 import '../../core/providers/open_with_providers.dart';
 import '../../core/providers/settings_provider.dart';
 import '../../core/providers/storage_providers.dart';
-import '../../core/providers/video_providers.dart';
 import '../../core/constants/branding.dart';
 import '../../core/utils/extension_parser.dart';
 import '../../core/utils/startup_page_order.dart';
@@ -21,7 +20,6 @@ import '../../domain/utils/storage_display_name.dart';
 import '../about/about_page.dart';
 import '../common/content_sized_menu.dart';
 import '../common/marquee_text.dart';
-import '../video/widgets/video_sort_picker.dart';
 
 const _appThemeChannel = MethodChannel('modi_file_explorer2/app_theme');
 
@@ -221,35 +219,31 @@ class _SettingsPanelState extends ConsumerState<SettingsPanel>
                                               ),
                                             ),
                                             children: [
-                                              ListTile(
-                                                title: Text('Dark Theme'),
-                                                trailing: Switch.adaptive(
-                                                  value: settings.darkTheme,
-                                                  onChanged: (value) =>
-                                                      _saveSetting(
-                                                        context,
-                                                        () async {
-                                                          await ref
-                                                              .read(
-                                                                appSettingsProvider
-                                                                    .notifier,
-                                                              )
-                                                              .setDarkTheme(
-                                                                value,
-                                                              );
-                                                          await _appThemeChannel
-                                                              .invokeMethod<
-                                                                void
-                                                              >(
-                                                                'setDarkTheme',
-                                                                {
-                                                                  'enabled':
-                                                                      value,
-                                                                },
-                                                              );
-                                                        },
-                                                      ),
-                                                ),
+                                              SwitchListTile.adaptive(
+                                                title: const Text('Dark Theme'),
+                                                value: settings.darkTheme,
+                                                onChanged: (value) =>
+                                                    _saveSetting(
+                                                      context,
+                                                      () async {
+                                                        await ref
+                                                            .read(
+                                                              appSettingsProvider
+                                                                  .notifier,
+                                                            )
+                                                            .setDarkTheme(
+                                                              value,
+                                                            );
+                                                        await _appThemeChannel
+                                                            .invokeMethod<void>(
+                                                              'setDarkTheme',
+                                                              {
+                                                                'enabled':
+                                                                    value,
+                                                              },
+                                                            );
+                                                      },
+                                                    ),
                                               ),
                                               ListTile(
                                                 title: Text('Default view'),
@@ -661,9 +655,6 @@ class _SettingsPanelState extends ConsumerState<SettingsPanel>
                                                 ),
                                               ),
                                             ],
-                                          ),
-                                          _VideoSettingsSection(
-                                            saveSetting: _saveSetting,
                                           ),
                                           ListTile(
                                             title: const Text('About'),
@@ -1331,376 +1322,6 @@ class _SettingsSwitch extends StatelessWidget {
     subtitle: subtitle == null ? null : Text(subtitle!),
     value: value,
     onChanged: enabled ? onChanged : null,
-  );
-}
-
-class _VideoSettingsSection extends ConsumerWidget {
-  const _VideoSettingsSection({required this.saveSetting});
-
-  final Future<void> Function(
-    BuildContext context,
-    Future<void> Function() save,
-  )
-  saveSetting;
-
-  @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final settings = ref.watch(videoPageSettingsProvider);
-    final fontSize = ref.watch(appSettingsProvider).fontSize;
-    final controller = ref.read(videoPageSettingsProvider.notifier);
-    final headingStyle = Theme.of(context).textTheme.titleMedium;
-    final choiceStyle = headingStyle?.copyWith(
-      fontSize: (headingStyle.fontSize ?? 14) - 2,
-    );
-    Future<void> update(VideoPageSettings next) =>
-        saveSetting(context, () => controller.update(next));
-
-    return ExpansionTile(
-      title: Text('Video', key: ValueKey('settings-video-$fontSize')),
-      children: [
-        ExpansionTile(
-          title: Text('View', key: ValueKey('settings-video-view-$fontSize')),
-          children: [
-            ListTile(
-              title: Text('View Mode', style: headingStyle),
-              dense: true,
-              visualDensity: VisualDensity.compact,
-            ),
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 8),
-              child: Wrap(
-                spacing: 2,
-                runSpacing: 2,
-                children: [
-                  _VideoModeChoice(
-                    label: 'Folders',
-                    icon: Icons.folder_copy_outlined,
-                    selected: settings.viewMode == 'folders',
-                    onTap: () => update(settings.copyWith(viewMode: 'folders')),
-                  ),
-                  _VideoModeChoice(
-                    label: 'All folders',
-                    icon: Icons.folder_open_outlined,
-                    selected: settings.viewMode == 'allFolders',
-                    onTap: () =>
-                        update(settings.copyWith(viewMode: 'allFolders')),
-                  ),
-                  _VideoModeChoice(
-                    label: 'Files',
-                    icon: Icons.video_library_outlined,
-                    selected: settings.viewMode == 'files',
-                    onTap: () => update(settings.copyWith(viewMode: 'files')),
-                  ),
-                ],
-              ),
-            ),
-            ListTile(
-              title: Text('Layout', style: headingStyle),
-              dense: true,
-              visualDensity: VisualDensity.compact,
-            ),
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 8),
-              child: Wrap(
-                spacing: 4,
-                children: [
-                  ChoiceChip(
-                    avatar: const Icon(Icons.view_list, size: 16),
-                    label: Text('List', style: choiceStyle),
-                    selected: settings.layout == 'list',
-                    showCheckmark: false,
-                    selectedColor: Color.alphaBlend(
-                      Theme.of(
-                        context,
-                      ).colorScheme.primary.withValues(alpha: 0.12),
-                      Theme.of(context).colorScheme.secondaryContainer,
-                    ),
-                    onSelected: (_) =>
-                        update(settings.copyWith(layout: 'list')),
-                    visualDensity: VisualDensity.compact,
-                    materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                    padding: const EdgeInsets.symmetric(horizontal: 4),
-                  ),
-                  ChoiceChip(
-                    avatar: const Icon(Icons.grid_view, size: 16),
-                    label: Text('Grid', style: choiceStyle),
-                    selected: settings.layout == 'grid',
-                    showCheckmark: false,
-                    selectedColor: Color.alphaBlend(
-                      Theme.of(
-                        context,
-                      ).colorScheme.primary.withValues(alpha: 0.12),
-                      Theme.of(context).colorScheme.secondaryContainer,
-                    ),
-                    onSelected: (_) =>
-                        update(settings.copyWith(layout: 'grid')),
-                    visualDensity: VisualDensity.compact,
-                    materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                    padding: const EdgeInsets.symmetric(horizontal: 4),
-                  ),
-                ],
-              ),
-            ),
-            ListTile(
-              title: Text('Sort', style: headingStyle),
-              dense: true,
-              visualDensity: VisualDensity.compact,
-            ),
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 12),
-              child: VideoSortPicker(
-                field: settings.sortField,
-                ascending: settings.sortAscending,
-                onChanged: (field, ascending) => update(
-                  settings.copyWith(sortField: field, sortAscending: ascending),
-                ),
-              ),
-            ),
-          ],
-        ),
-        ExpansionTile(
-          title: Text(
-            'Fields',
-            key: ValueKey('settings-video-fields-$fontSize'),
-          ),
-          children: [
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 8),
-              child: LayoutBuilder(
-                builder: (context, constraints) {
-                  final cellWidth = constraints.maxWidth / 3;
-                  return Wrap(
-                    children: [
-                      _VideoFieldCheckbox(
-                        width: cellWidth,
-                        label: 'Thumbnail',
-                        value: settings.showThumbnail,
-                        onChanged: (value) =>
-                            update(settings.copyWith(showThumbnail: value)),
-                      ),
-                      _VideoFieldCheckbox(
-                        width: cellWidth,
-                        label: 'Length',
-                        value: settings.showLength,
-                        onChanged: (value) =>
-                            update(settings.copyWith(showLength: value)),
-                      ),
-                      _VideoFieldCheckbox(
-                        width: cellWidth,
-                        label: 'File extension',
-                        value: settings.showFileExtension,
-                        onChanged: (value) =>
-                            update(settings.copyWith(showFileExtension: value)),
-                      ),
-                      _VideoFieldCheckbox(
-                        width: cellWidth,
-                        label: 'Played time',
-                        value: settings.showPlayedTime,
-                        onChanged: (value) =>
-                            update(settings.copyWith(showPlayedTime: value)),
-                      ),
-                      _VideoFieldCheckbox(
-                        width: cellWidth,
-                        label: 'Resolution',
-                        value: settings.showResolution,
-                        onChanged: (value) =>
-                            update(settings.copyWith(showResolution: value)),
-                      ),
-                      _VideoFieldCheckbox(
-                        width: cellWidth,
-                        label: 'Frame rate',
-                        value: settings.showFrameRate,
-                        onChanged: (value) =>
-                            update(settings.copyWith(showFrameRate: value)),
-                      ),
-                      _VideoFieldCheckbox(
-                        width: cellWidth,
-                        label: 'Path',
-                        value: settings.showPath,
-                        onChanged: (value) =>
-                            update(settings.copyWith(showPath: value)),
-                      ),
-                      _VideoFieldCheckbox(
-                        width: cellWidth,
-                        label: 'Size',
-                        value: settings.showSize,
-                        onChanged: (value) =>
-                            update(settings.copyWith(showSize: value)),
-                      ),
-                      _VideoFieldCheckbox(
-                        width: cellWidth,
-                        label: 'Date',
-                        value: settings.showDate,
-                        onChanged: (value) =>
-                            update(settings.copyWith(showDate: value)),
-                      ),
-                      _VideoFieldCheckbox(
-                        width: cellWidth,
-                        label: 'Contents',
-                        value: settings.showContents,
-                        onChanged: (value) =>
-                            update(settings.copyWith(showContents: value)),
-                      ),
-                    ],
-                  );
-                },
-              ),
-            ),
-            SwitchListTile.adaptive(
-              title: const Text('Scroll long names'),
-              value: settings.scrollLongNames,
-              onChanged: (value) =>
-                  update(settings.copyWith(scrollLongNames: value)),
-            ),
-            ListTile(
-              title: const Text('Name character limit'),
-              enabled: !settings.scrollLongNames,
-              trailing: DropdownButton<int>(
-                value: settings.nameCharacterLimit,
-                items: const [
-                  DropdownMenuItem(value: 1000, child: Text('Full / 1000')),
-                  DropdownMenuItem(value: 250, child: Text('250')),
-                  DropdownMenuItem(value: 120, child: Text('120')),
-                  DropdownMenuItem(value: 100, child: Text('100')),
-                  DropdownMenuItem(value: 50, child: Text('50')),
-                ],
-                onChanged: settings.scrollLongNames
-                    ? null
-                    : (value) {
-                        if (value != null) {
-                          update(settings.copyWith(nameCharacterLimit: value));
-                        }
-                      },
-              ),
-            ),
-          ],
-        ),
-        ExpansionTile(
-          title: Text(
-            'Advanced',
-            key: ValueKey('settings-video-advanced-$fontSize'),
-          ),
-          children: [
-            SwitchListTile.adaptive(
-              title: const Text('Display length over thumbnail'),
-              value: settings.displayLengthOverThumbnail,
-              onChanged: (value) =>
-                  update(settings.copyWith(displayLengthOverThumbnail: value)),
-            ),
-            SwitchListTile.adaptive(
-              title: const Text('Show hidden files and folders'),
-              value: settings.showHiddenFilesAndFolders,
-              onChanged: (value) =>
-                  update(settings.copyWith(showHiddenFilesAndFolders: value)),
-            ),
-            SwitchListTile.adaptive(
-              title: const Text('Recognize .nomedia'),
-              value: settings.recognizeNomedia,
-              onChanged: (value) =>
-                  update(settings.copyWith(recognizeNomedia: value)),
-            ),
-            SwitchListTile.adaptive(
-              title: const Text('Return to Videos page after playing'),
-              value: settings.returnToVideosAfterPlaying,
-              onChanged: (value) =>
-                  update(settings.copyWith(returnToVideosAfterPlaying: value)),
-            ),
-            SwitchListTile.adaptive(
-              title: const Text('Show path bar'),
-              value: settings.showPathBar,
-              onChanged: (value) =>
-                  update(settings.copyWith(showPathBar: value)),
-            ),
-          ],
-        ),
-      ],
-    );
-  }
-}
-
-class _VideoModeChoice extends StatelessWidget {
-  const _VideoModeChoice({
-    required this.label,
-    required this.icon,
-    required this.selected,
-    required this.onTap,
-  });
-
-  final String label;
-  final IconData icon;
-  final bool selected;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final headingStyle = Theme.of(context).textTheme.titleMedium;
-    final choiceStyle = headingStyle?.copyWith(
-      fontSize: (headingStyle.fontSize ?? 14) - 2,
-    );
-    final colorScheme = Theme.of(context).colorScheme;
-    return ChoiceChip(
-      avatar: Icon(icon, size: 16),
-      label: Text(label, style: choiceStyle),
-      selected: selected,
-      showCheckmark: false,
-      selectedColor: Color.alphaBlend(
-        colorScheme.primary.withValues(alpha: 0.12),
-        colorScheme.secondaryContainer,
-      ),
-      onSelected: (_) => onTap(),
-      visualDensity: VisualDensity.compact,
-      materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-      padding: const EdgeInsets.symmetric(horizontal: 4),
-    );
-  }
-}
-
-class _VideoFieldCheckbox extends StatelessWidget {
-  const _VideoFieldCheckbox({
-    required this.width,
-    required this.label,
-    required this.value,
-    required this.onChanged,
-  });
-
-  final double width;
-  final String label;
-  final bool value;
-  final ValueChanged<bool> onChanged;
-
-  @override
-  Widget build(BuildContext context) => SizedBox(
-    width: width,
-    child: Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 6),
-      child: Row(
-        children: [
-          SizedBox(
-            width: 28,
-            height: 28,
-            child: Checkbox(
-              value: value,
-              onChanged: (next) {
-                if (next != null) onChanged(next);
-              },
-              visualDensity: VisualDensity.compact,
-            ),
-          ),
-          const SizedBox(width: 3),
-          Expanded(
-            child: InkWell(
-              onTap: () => onChanged(!value),
-              child: Text(
-                label,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: Theme.of(context).textTheme.labelSmall,
-              ),
-            ),
-          ),
-        ],
-      ),
-    ),
   );
 }
 

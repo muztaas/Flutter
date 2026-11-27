@@ -36,6 +36,9 @@ class MarqueeText extends StatefulWidget {
   final MarqueeStyle styleMode;
   final bool isActive;
   final bool isManuallyScrollable;
+  final int? repeatCount;
+  final VoidCallback? onRepeatComplete;
+  final double gapSizeFactor;
 
   const MarqueeText(
     this.text, {
@@ -45,8 +48,11 @@ class MarqueeText extends StatefulWidget {
     this.styleMode = MarqueeStyle.continuousLoop,
     this.isActive = true,
     this.isManuallyScrollable = false,
+    this.repeatCount,
+    this.onRepeatComplete,
+    this.gapSizeFactor = 1.5,
     this.textSpan,
-  });
+  }) : assert(repeatCount == null || repeatCount > 0);
 
   @override
   State<MarqueeText> createState() => _MarqueeTextState();
@@ -54,8 +60,6 @@ class MarqueeText extends StatefulWidget {
 
 class _MarqueeTextState extends State<MarqueeText>
     with SingleTickerProviderStateMixin, WidgetsBindingObserver {
-  static const double _gapFontSizeFactor = 1.5;
-
   late final AnimationController _controller;
   bool _appIsResumed = true;
   bool _pageIsVisible = true;
@@ -88,7 +92,9 @@ class _MarqueeTextState extends State<MarqueeText>
         oldWidget.style != widget.style ||
         oldWidget.styleMode != widget.styleMode ||
         oldWidget.isActive != widget.isActive ||
-        oldWidget.isManuallyScrollable != widget.isManuallyScrollable) {
+        oldWidget.isManuallyScrollable != widget.isManuallyScrollable ||
+        oldWidget.gapSizeFactor != widget.gapSizeFactor ||
+        oldWidget.repeatCount != widget.repeatCount) {
       _resetAnimation();
     }
   }
@@ -132,7 +138,14 @@ class _MarqueeTextState extends State<MarqueeText>
         _animationRequested = false;
         return;
       }
-      _controller.repeat();
+      final repeatCount = widget.repeatCount;
+      if (repeatCount == null) {
+        _controller.repeat();
+      } else {
+        _controller.repeat(count: repeatCount).then((_) {
+          if (mounted && _canAnimate) widget.onRepeatComplete?.call();
+        });
+      }
     });
   }
 
@@ -167,14 +180,12 @@ class _MarqueeTextState extends State<MarqueeText>
           final width = constraints.maxWidth.isFinite
               ? constraints.maxWidth
               : painter.width;
-          return ClipRect(
-            child: _buildText(textSpan, width, textStyle),
-          );
+          return ClipRect(child: _buildText(textSpan, width, textStyle));
         }
 
-        final gap = MediaQuery.textScalerOf(context).scale(
-          (textStyle?.fontSize ?? 14) * _gapFontSizeFactor,
-        );
+        final gap = MediaQuery.textScalerOf(
+          context,
+        ).scale((textStyle?.fontSize ?? 14) * widget.gapSizeFactor);
         final cycleWidth = painter.width + gap;
         final scrollDuration = Duration(
           milliseconds: (cycleWidth * marqueeOverflowToScrollDurationRatio)
