@@ -294,10 +294,15 @@ class AndroidVideoRepository
   @override
   Future<List<VideoFile>?> loadVideoLibrarySnapshot({
     required String driveId,
+    required String rootPath,
   }) async {
     final support = await getApplicationSupportDirectory();
     final path = '${support.path}${Platform.pathSeparator}video-library.json';
-    return compute(_readVideoLibrarySnapshot, (path: path, driveId: driveId));
+    return compute(_readVideoLibrarySnapshot, (
+      path: path,
+      driveId: driveId,
+      rootPath: rootPath,
+    ));
   }
 
   @override
@@ -1093,7 +1098,7 @@ class _QueuedVideoTask {
 }
 
 List<VideoFile>? _readVideoLibrarySnapshot(
-  ({String path, String driveId}) input,
+  ({String path, String driveId, String rootPath}) input,
 ) {
   final file = File(input.path);
   if (!file.existsSync()) return null;
@@ -1101,6 +1106,28 @@ List<VideoFile>? _readVideoLibrarySnapshot(
   if (decoded is! List) {
     throw const FormatException('Saved video library snapshot is invalid.');
   }
+  final rootPath = input.rootPath
+      .replaceAll('\\', '/')
+      .replaceAll(RegExp(r'/+$'), '');
+  final nomediaByDirectory = <String, bool>{};
+  bool isInsideNomedia(String relativePath) {
+    final segments = relativePath.split('/')..removeLast();
+    var parent = '';
+    var insideNomedia = false;
+    for (final segment in segments) {
+      parent = parent.isEmpty ? segment : '$parent/$segment';
+      final cached = nomediaByDirectory[parent];
+      if (cached == true) {
+        insideNomedia = true;
+      } else if (cached == null) {
+        insideNomedia =
+            insideNomedia || File('$rootPath/$parent/.nomedia').existsSync();
+        nomediaByDirectory[parent] = insideNomedia;
+      }
+    }
+    return insideNomedia;
+  }
+
   return decoded
       .map((item) {
         if (item is! Map) {
@@ -1136,7 +1163,7 @@ List<VideoFile>? _readVideoLibrarySnapshot(
           size: size,
           modified: DateTime.fromMillisecondsSinceEpoch(modified),
           isHidden: relativePath.split('/').any((part) => part.startsWith('.')),
-          isInsideNomedia: false,
+          isInsideNomedia: isInsideNomedia(relativePath),
         );
       })
       .whereType<VideoFile>()

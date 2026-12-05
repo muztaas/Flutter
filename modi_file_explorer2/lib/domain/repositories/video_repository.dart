@@ -101,7 +101,10 @@ abstract interface class VideoRepository {
 }
 
 abstract interface class VideoLibrarySnapshotRepository {
-  Future<List<VideoFile>?> loadVideoLibrarySnapshot({required String driveId});
+  Future<List<VideoFile>?> loadVideoLibrarySnapshot({
+    required String driveId,
+    required String rootPath,
+  });
 
   Future<void> saveVideoLibrarySnapshot(VideoLibraryScan library);
 }

@@ -17,7 +17,6 @@ import '../../core/providers/settings_provider.dart';
 import '../../core/providers/storage_providers.dart';
 import '../../core/providers/file_type_categories_provider.dart';
 import '../../core/providers/video_providers.dart';
-import '../../core/tabs/tabs_manager.dart';
 import '../../core/utils/file_name_comparator.dart';
 import '../../core/utils/font_scaled_spacing.dart';
 import '../../core/utils/display_file_name.dart';
@@ -25,7 +24,6 @@ import '../../core/utils/file_type_colors.dart';
 import '../../core/utils/format_bytes.dart';
 import '../../core/utils/time_format.dart';
 import '../../domain/entities/search_result.dart';
-import '../../domain/entities/comparer_source.dart';
 import '../../domain/entities/search_scope.dart';
 import '../../domain/entities/video_file.dart';
 import '../../domain/entities/video_folder.dart';
@@ -95,6 +93,8 @@ class VideoTabState extends ConsumerState<VideoTab>
   final ScrollController _itemsScrollController = ScrollController();
   final Set<String> _selectedPaths = {};
   List<VideoStatusTarget> _pendingCopyTargets = [];
+  List<VideoFile> _pendingCutVideos = [];
+  bool _pendingTargetsAreCut = false;
   late final StreamSubscription<FileChangeEvent> _fileChangeSubscription;
   final List<FileChange> _pendingFileChanges = [];
   bool _applyingFileChanges = false;
@@ -396,53 +396,18 @@ class VideoTabState extends ConsumerState<VideoTab>
       ];
     }
     return [
-      if (_selectedPaths.length == 2)
-        const PopupMenuItem(value: 'compare', child: Text('Compare')),
-      const PopupMenuItem(value: 'rename', child: Text('Rename')),
-      const PopupMenuItem(value: 'delete', child: Text('Delete')),
-      const PopupMenuItem(value: 'copy', child: Text('Copy')),
       const PopupMenuItem(value: 'select_all', child: Text('Select All')),
-      const PopupMenuItem(value: 'properties', child: Text('Properties')),
+      const PopupMenuItem(value: 'rename', child: Text('Rename')),
+      const PopupMenuItem(value: 'copy', child: Text('Copy')),
+      const PopupMenuItem(value: 'cut', child: Text('Cut')),
+      const PopupMenuItem(value: 'delete', child: Text('Delete')),
       const PopupMenuItem(value: 'label', child: Text('Label')),
+      const PopupMenuItem(value: 'properties', child: Text('Properties')),
     ];
   }
 
   Future<void> _handleMenuAction(String action) async {
     switch (action) {
-      case 'compare':
-        final targets = _selectedTargets();
-        if (targets.length != 2) {
-          _showMessage('One or more selected items are no longer available.');
-          return;
-        }
-        if (targets[0].isFolder != targets[1].isFolder) {
-          _showMessage('Select two files or two folders.');
-          return;
-        }
-        final drive = ref
-            .read(videoTabProvider(widget.sessionId))
-            .library
-            ?.drive;
-        if (drive == null) {
-          _showMessage('The selected video storage is no longer available.');
-          return;
-        }
-        String absolutePath(VideoStatusTarget target) {
-          final relative = target.relativePath.replaceAll('/', Platform.pathSeparator);
-          return relative.isEmpty
-              ? drive.path
-              : '${drive.path}${Platform.pathSeparator}$relative';
-        }
-
-        TabsManager.instance.openComparerTab(
-          left: targets[0].isFolder
-              ? ComparerSource.folder(absolutePath(targets[0]))
-              : ComparerSource.file(absolutePath(targets[0])),
-          right: targets[1].isFolder
-              ? ComparerSource.folder(absolutePath(targets[1]))
-              : ComparerSource.file(absolutePath(targets[1])),
-        );
-        return;
       case 'select':
         setState(() => _selectionMode = true);
         _showMessage('Selection mode enabled');
@@ -551,9 +516,36 @@ class VideoTabState extends ConsumerState<VideoTab>
         return;
       case 'copy':
         _pendingCopyTargets = _selectedTargets();
+        _pendingCutVideos = [];
+        _pendingTargetsAreCut = false;
         _exitSelection();
         _showMessage(
           '${_pendingCopyTargets.length} item(s) ready to copy; open a folder and tap Paste',
+        );
+        return;
+      case 'cut':
+        final targets = _selectedTargets();
+        final library = ref.read(videoTabProvider(widget.sessionId)).library;
+        _pendingCopyTargets = targets;
+        _pendingCutVideos = library == null
+            ? []
+            : library.videos
+                  .where(
+                    (video) => targets.any(
+                      (target) =>
+                          target.driveId == video.driveId &&
+                          (target.isFolder
+                              ? video.relativePath.startsWith(
+                                  '${target.relativePath}/',
+                                )
+                              : video.relativePath == target.relativePath),
+                    ),
+                  )
+                  .toList();
+        _pendingTargetsAreCut = true;
+        _exitSelection();
+        _showMessage(
+          '${_pendingCopyTargets.length} item(s) ready to cut; open a folder and tap Paste',
         );
         return;
     }
@@ -1327,13 +1319,21 @@ class VideoTabState extends ConsumerState<VideoTab>
       _showMessage('Open a folder first to choose a paste destination');
       return;
     }
+    final isCut = _pendingTargetsAreCut;
     var copied = 0;
+    var moved = 0;
     Object? failure;
     String? applyToAll;
     final changes = <FileChange>[];
     for (final source in List<VideoStatusTarget>.of(_pendingCopyTargets)) {
       final sourceName = source.relativePath.split('/').last;
       final targetRelativePath = '${state.folderPath}/$sourceName';
+      if (isCut &&
+          source.driveId == library.drive.id &&
+          source.relativePath == targetRelativePath) {
+        failure ??= StateError('The selected item is already in this folder');
+        continue;
+      }
       var targetName = sourceName;
       var replace = false;
       try {
@@ -1360,7 +1360,8 @@ class VideoTabState extends ConsumerState<VideoTab>
             replace = decision == 'replace' || decision == 'replaceAll';
           }
         }
-        if (source.isFolder && !await _confirmFolderAction(source, 'copy')) {
+        final action = isCut ? 'move' : 'copy';
+        if (source.isFolder && !await _confirmFolderAction(source, action)) {
           continue;
         }
         await ref
@@ -1373,18 +1374,112 @@ class VideoTabState extends ConsumerState<VideoTab>
               targetName: targetName,
               replaceExisting: replace,
             );
-        copied++;
-        final path = _absolutePathFor(
-          library.drive.id,
-          _joinRelativePath(state.folderPath, targetName),
+        final destinationRelativePath = _joinRelativePath(
+          state.folderPath,
+          targetName,
         );
-        if (path != null) {
-          changes.add(
-            FileChange(
-              kind: replace ? FileChangeKind.modified : FileChangeKind.created,
-              path: path,
-            ),
+        if (isCut) {
+          try {
+            await ref
+                .read(videoInformationProvider)
+                .deletePath(
+                  driveId: source.driveId,
+                  relativePath: source.relativePath,
+                );
+          } catch (error) {
+            failure ??= error;
+            final destinationPath = _absolutePathFor(
+              library.drive.id,
+              destinationRelativePath,
+            );
+            if (destinationPath != null) {
+              changes.add(
+                FileChange(kind: FileChangeKind.created, path: destinationPath),
+              );
+            }
+            continue;
+          }
+          moved++;
+          final sourcePath = _absolutePathFor(
+            source.driveId,
+            source.relativePath,
           );
+          final destinationPath = _absolutePathFor(
+            library.drive.id,
+            destinationRelativePath,
+          );
+          if (sourcePath != null && destinationPath != null) {
+            changes.add(
+              FileChange(
+                kind: FileChangeKind.renamed,
+                oldPath: sourcePath,
+                newPath: destinationPath,
+              ),
+            );
+          } else {
+            if (sourcePath != null) {
+              changes.add(
+                FileChange(kind: FileChangeKind.deleted, path: sourcePath),
+              );
+            }
+            if (destinationPath != null) {
+              changes.add(
+                FileChange(kind: FileChangeKind.created, path: destinationPath),
+              );
+            }
+          }
+          if (source.driveId != library.drive.id) {
+            for (final video in _pendingCutVideos.where(
+              (video) =>
+                  video.driveId == source.driveId &&
+                  (source.isFolder
+                      ? video.relativePath.startsWith('${source.relativePath}/')
+                      : video.relativePath == source.relativePath),
+            )) {
+              final suffix = video.relativePath == source.relativePath
+                  ? ''
+                  : video.relativePath.substring(
+                      source.relativePath.length + 1,
+                    );
+              final movedPath = suffix.isEmpty
+                  ? destinationRelativePath
+                  : '$destinationRelativePath/$suffix';
+              final name = movedPath.split('/').last;
+              await ref
+                  .read(videoInformationProvider)
+                  .moveRecord(
+                    video,
+                    VideoFile(
+                      driveId: library.drive.id,
+                      relativePath: movedPath,
+                      name: name,
+                      extension: video.extension,
+                      size: video.size,
+                      modified: video.modified,
+                      isHidden: movedPath
+                          .split('/')
+                          .any((part) => part.startsWith('.')),
+                      isInsideNomedia: video.isInsideNomedia,
+                    ),
+                  );
+            }
+          }
+        } else {
+          copied++;
+          final path = _absolutePathFor(
+            library.drive.id,
+            destinationRelativePath,
+          );
+          if (path != null) {
+            changes.add(
+              FileChange(
+                kind: replace
+                    ? FileChangeKind.modified
+                    : FileChangeKind.created,
+                path: path,
+              ),
+            );
+          }
         }
       } catch (error) {
         failure ??= error;
@@ -1392,13 +1487,17 @@ class VideoTabState extends ConsumerState<VideoTab>
     }
     if (!mounted) return;
     FileChangeNotifier.instance.publish(changes);
-    setState(() => _pendingCopyTargets = []);
+    setState(() {
+      _pendingCopyTargets = [];
+      _pendingCutVideos = [];
+      _pendingTargetsAreCut = false;
+    });
     _showMessage(
-      copied > 0
-          ? '$copied item(s) pasted${failure == null ? '' : '; some failed: $failure'}'
+      (isCut ? moved : copied) > 0
+          ? '${isCut ? moved : copied} item(s) ${isCut ? 'moved' : 'pasted'}${failure == null ? '' : '; some failed: $failure'}'
           : failure == null
-          ? 'Paste cancelled or no items were copied'
-          : 'Paste failed: $failure',
+          ? 'Paste cancelled or no items were ${isCut ? 'moved' : 'copied'}'
+          : '${isCut ? 'Move' : 'Paste'} failed: $failure',
     );
   }
 
@@ -1436,7 +1535,10 @@ class VideoTabState extends ConsumerState<VideoTab>
         try {
           await ref
               .read(videoTabProvider(widget.sessionId).notifier)
-              .applyFileChanges(FileChangeEvent(changes));
+              .applyFileChanges(
+                FileChangeEvent(changes),
+                settings: ref.read(videoPageSettingsProvider),
+              );
         } catch (error) {
           if (mounted) {
             _showMessage('Could not sync changed video files: $error');
@@ -2225,7 +2327,7 @@ class VideoTabState extends ConsumerState<VideoTab>
                   children: [
                     Expanded(
                       child: Text(
-                        '${_pendingCopyTargets.length} item(s) ready to copy',
+                        '${_pendingCopyTargets.length} item(s) ready to ${_pendingTargetsAreCut ? 'move' : 'copy'}',
                         style: Theme.of(context).textTheme.bodySmall,
                       ),
                     ),
@@ -2234,7 +2336,13 @@ class VideoTabState extends ConsumerState<VideoTab>
                       child: const Text('Paste'),
                     ),
                     TextButton(
-                      onPressed: () => setState(() => _pendingCopyTargets = []),
+                      onPressed: () {
+                        setState(() {
+                          _pendingCopyTargets = [];
+                          _pendingCutVideos = [];
+                          _pendingTargetsAreCut = false;
+                        });
+                      },
                       child: const Text('Cancel'),
                     ),
                   ],

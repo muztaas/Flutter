@@ -184,6 +184,8 @@ enum VideoResumeMode { yes, no, askAtVideoStartup }
 
 enum VideoScrubberColor { blue, red }
 
+enum VideoPlayerOrientation { defaultOrientation, landscape, portrait }
+
 enum VideoListPlaybackBehavior { keepList, removePlayed }
 
 enum VideoPlaylistEndBehavior {
@@ -244,6 +246,7 @@ class VideoPageSettings {
     this.scrollLongNames = true,
     this.nameCharacterLimit = 1000,
     this.scrubberColor = VideoScrubberColor.blue,
+    this.playerOrientation = VideoPlayerOrientation.landscape,
     this.displayLengthOverThumbnail = true,
     this.showHiddenFilesAndFolders = false,
     this.recognizeNomedia = true,
@@ -277,6 +280,7 @@ class VideoPageSettings {
   final bool scrollLongNames;
   final int nameCharacterLimit;
   final VideoScrubberColor scrubberColor;
+  final VideoPlayerOrientation playerOrientation;
   final bool displayLengthOverThumbnail;
   final bool showHiddenFilesAndFolders;
   final bool recognizeNomedia;
@@ -310,6 +314,7 @@ class VideoPageSettings {
     bool? scrollLongNames,
     int? nameCharacterLimit,
     VideoScrubberColor? scrubberColor,
+    VideoPlayerOrientation? playerOrientation,
     bool? displayLengthOverThumbnail,
     bool? showHiddenFilesAndFolders,
     bool? recognizeNomedia,
@@ -342,6 +347,7 @@ class VideoPageSettings {
     scrollLongNames: scrollLongNames ?? this.scrollLongNames,
     nameCharacterLimit: nameCharacterLimit ?? this.nameCharacterLimit,
     scrubberColor: scrubberColor ?? this.scrubberColor,
+    playerOrientation: playerOrientation ?? this.playerOrientation,
     displayLengthOverThumbnail:
         displayLengthOverThumbnail ?? this.displayLengthOverThumbnail,
     showHiddenFilesAndFolders:
@@ -391,6 +397,14 @@ class VideoPageSettings {
       'red' => VideoScrubberColor.red,
       _ => VideoScrubberColor.blue,
     };
+    final playerOrientation = switch (preferences.getString(
+      'video.player.orientation',
+    )) {
+      'portrait' => VideoPlayerOrientation.portrait,
+      'landscape' => VideoPlayerOrientation.landscape,
+      'defaultOrientation' => VideoPlayerOrientation.defaultOrientation,
+      _ => VideoPlayerOrientation.landscape,
+    };
     final horizontalSwipeSeekSeconds =
         preferences.getInt('video.player.horizontalSwipeSeekSeconds') ?? 60;
     final longPressPlaybackSpeed =
@@ -418,6 +432,7 @@ class VideoPageSettings {
           ? nameCharacterLimit
           : 1000,
       scrubberColor: scrubberColor,
+      playerOrientation: playerOrientation,
       displayLengthOverThumbnail:
           preferences.getBool('video.advanced.displayLengthOverThumbnail') ??
           true,
@@ -574,6 +589,14 @@ class VideoPageSettingsController extends StateNotifier<VideoPageSettings> {
         preferences.setString(
           'video.player.scrubberColor',
           next.scrubberColor.name,
+        ),
+      );
+    }
+    if (previous.playerOrientation != next.playerOrientation) {
+      writes.add(
+        preferences.setString(
+          'video.player.orientation',
+          next.playerOrientation.name,
         ),
       );
     }
@@ -785,7 +808,10 @@ class VideoTabController extends StateNotifier<VideoLibraryTabState> {
     useCachedSnapshot: false,
   );
 
-  Future<void> applyFileChanges(FileChangeEvent event) async {
+  Future<void> applyFileChanges(
+    FileChangeEvent event, {
+    required VideoPageSettings settings,
+  }) async {
     final library = state.library;
     if (library == null) return;
     final root = library.drive.path
@@ -806,6 +832,7 @@ class VideoTabController extends StateNotifier<VideoLibraryTabState> {
 
     var videos = List<VideoFile>.of(library.videos);
     var folders = List<VideoFolder>.of(library.folders);
+    var requiresRefresh = false;
     for (final change in event.changes) {
       if (change.kind == FileChangeKind.deleted ||
           (change.kind == FileChangeKind.refreshRequired &&
@@ -829,7 +856,10 @@ class VideoTabController extends StateNotifier<VideoLibraryTabState> {
       } else if (change.kind == FileChangeKind.renamed) {
         final oldPath = relativePath(change.oldPath);
         final newPath = relativePath(change.newPath);
-        if (oldPath == null || newPath == null) continue;
+        if (oldPath == null || newPath == null) {
+          if (oldPath != null || newPath != null) requiresRefresh = true;
+          continue;
+        }
         for (final video in videos.where(
           (video) =>
               video.relativePath == oldPath ||
@@ -893,6 +923,10 @@ class VideoTabController extends StateNotifier<VideoLibraryTabState> {
           );
         }).toList();
       }
+    }
+    if (requiresRefresh) {
+      await refresh(permissionGranted: true, settings: settings);
+      return;
     }
     folders = await _foldersForVideos(videos, folders);
     if (state.library != library) return;

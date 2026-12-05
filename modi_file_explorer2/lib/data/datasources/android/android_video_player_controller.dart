@@ -50,9 +50,6 @@ class AndroidVideoPlayerController implements VideoPlayerController {
     final result = await _methods.invokeMapMethod<String, Object?>('create', {
       'sessionId': _sessionId,
       'path': item.path,
-      'width': item.knownInformation?.width,
-      'height': item.knownInformation?.height,
-      'rotationDegrees': item.knownInformation?.rotationDegrees ?? 0,
       'resumePositionMilliseconds': resumePosition.inMilliseconds,
       'autoPlay': autoPlay,
     });
@@ -73,9 +70,6 @@ class AndroidVideoPlayerController implements VideoPlayerController {
     await _methods.invokeMethod<void>('setSource', {
       'sessionId': _sessionId,
       'path': item.path,
-      'width': item.knownInformation?.width,
-      'height': item.knownInformation?.height,
-      'rotationDegrees': item.knownInformation?.rotationDegrees ?? 0,
       'resumePositionMilliseconds': resumePosition.inMilliseconds,
       'autoPlay': autoPlay,
     });

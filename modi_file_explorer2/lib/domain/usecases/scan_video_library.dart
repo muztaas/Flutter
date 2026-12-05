@@ -28,7 +28,7 @@ class ScanVideoLibrary {
     }
     final drive = internalDrives.first;
     final videos = await (snapshotRepository as VideoLibrarySnapshotRepository)
-        .loadVideoLibrarySnapshot(driveId: drive.id);
+        .loadVideoLibrarySnapshot(driveId: drive.id, rootPath: drive.path);
     if (videos == null) return null;
     return VideoLibraryScan(
       drive: drive,

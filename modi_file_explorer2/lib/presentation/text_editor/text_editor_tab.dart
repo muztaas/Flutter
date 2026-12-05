@@ -140,6 +140,18 @@ class TextEditorTabState extends ConsumerState<TextEditorTab>
   Future<bool> saveFromClosePrompt() => _save(showFeedback: false);
 
   Future<bool> handleWillPop({required VoidCallback onClose}) async {
+    final controller = _controller;
+    final selection = controller?.selection;
+    if (controller != null &&
+        selection != null &&
+        selection.isValid &&
+        !selection.isCollapsed) {
+      controller.selection = TextSelection.collapsed(
+        offset: selection.extentOffset,
+      );
+      return true;
+    }
+
     if (_editing) {
       _toggleEditing();
       return true;

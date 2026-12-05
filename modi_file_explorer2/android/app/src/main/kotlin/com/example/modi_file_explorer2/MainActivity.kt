@@ -329,8 +329,6 @@ class MainActivity : FlutterActivity() {
 	private var pptxPlatformChannel: PptxPlatformChannel? = null
 	private var videoPlayerEventSink: EventChannel.EventSink? = null
 	private var activeVideoPlayer: NativeVideoPlayer? = null
-	private var lastConfigurationOrientation = Configuration.ORIENTATION_UNDEFINED
-	private var activityResumed = false
 	private val videoMediaExecutor = ThreadPoolExecutor(
 		3,
 		3,
@@ -875,9 +873,6 @@ class MainActivity : FlutterActivity() {
 		private val sessionId: String,
 		private val textureEntry: TextureRegistry.SurfaceTextureEntry,
 		path: String,
-		initialWidth: Int?,
-		initialHeight: Int?,
-		initialRotation: Int,
 		initialResumePositionMilliseconds: Long,
 		initialAutoPlay: Boolean,
 	) : Player.Listener {
@@ -887,11 +882,13 @@ class MainActivity : FlutterActivity() {
 			.build()
 		private var isServicePlayer = false
 		private var backgroundPlaybackEnabled = false
-		private var width = initialWidth ?: 0
-		private var height = initialHeight ?: 0
-		private var rotationDegrees = initialRotation
+		private var width = 0
+		private var height = 0
+		private var rotationDegrees = 0
 		private var error: String? = null
 		private var subtitleCueText: String? = null
+		private var renderedFirstFrame = false
+		private var surfaceRecoveryAttempted = false
 		private var pendingResumePositionMilliseconds =
 			initialResumePositionMilliseconds.coerceAtLeast(0L)
 		private var resumeHandled = false
@@ -904,9 +901,19 @@ class MainActivity : FlutterActivity() {
 				videoPlayerHandler.postDelayed(this, 250)
 			}
 		}
+		private val firstFrameRecovery = Runnable {
+			if (activeVideoPlayer === this@NativeVideoPlayer &&
+				player.isPlaying &&
+				!renderedFirstFrame &&
+				!surfaceRecoveryAttempted &&
+				hasVideoTrack()
+			) {
+				surfaceRecoveryAttempted = true
+				rebindVideoSurface()
+			}
+		}
 
 		init {
-			updateVideoOutputSize(width, height)
 			player.setAudioAttributes(
 				AudioAttributes.Builder()
 					.setUsage(C.USAGE_MEDIA)
@@ -930,7 +937,9 @@ class MainActivity : FlutterActivity() {
 		override fun onIsPlayingChanged(isPlaying: Boolean) {
 			if (isPlaying) {
 				window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+				scheduleFirstFrameRecovery()
 			} else {
+				videoPlayerHandler.removeCallbacks(firstFrameRecovery)
 				window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 			}
 			emit()
@@ -949,6 +958,9 @@ class MainActivity : FlutterActivity() {
 					player.seekTo(resumePosition)
 				}
 			}
+			if (playbackState == Player.STATE_READY && player.isPlaying) {
+				scheduleFirstFrameRecovery()
+			}
 			emit()
 		}
 
@@ -957,19 +969,30 @@ class MainActivity : FlutterActivity() {
 			height = videoSize.height
 			rotationDegrees = videoSize.unappliedRotationDegrees
 			updateVideoOutputSize(width, height)
+			if (player.isPlaying) scheduleFirstFrameRecovery()
 			emit()
 		}
 
+		override fun onRenderedFirstFrame() {
+			renderedFirstFrame = true
+			videoPlayerHandler.removeCallbacks(firstFrameRecovery)
+		}
+
 		override fun onTracksChanged(tracks: Tracks) {
+			if (player.isPlaying) scheduleFirstFrameRecovery()
 			emit()
 		}
 
 		override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
 			subtitleCueText = null
+			renderedFirstFrame = false
+			surfaceRecoveryAttempted = false
+			videoPlayerHandler.removeCallbacks(firstFrameRecovery)
 			resumeHandled = pendingResumePositionMilliseconds <= 0L
 			resumedPositionMilliseconds = 0L
 			width = 0
 			height = 0
+			rotationDegrees = 0
 			emit()
 		}
 
@@ -991,12 +1014,24 @@ class MainActivity : FlutterActivity() {
 		}
 
 		fun resumeToForeground() {
-			refreshVideoSurface()
+			if (!renderedFirstFrame && player.isPlaying) {
+				scheduleFirstFrameRecovery()
+			}
 		}
 
-		fun refreshVideoSurface() {
+		private fun scheduleFirstFrameRecovery() {
+			if (renderedFirstFrame || surfaceRecoveryAttempted || !hasVideoTrack()) {
+				return
+			}
+			videoPlayerHandler.removeCallbacks(firstFrameRecovery)
+			videoPlayerHandler.postDelayed(firstFrameRecovery, 5_000L)
+		}
+
+		private fun hasVideoTrack(): Boolean =
+			player.currentTracks.groups.any { it.type == C.TRACK_TYPE_VIDEO }
+
+		private fun rebindVideoSurface() {
 			if (!textureSurface.isValid) return
-			updateVideoOutputSize(width, height)
 			player.clearVideoSurface()
 			player.setVideoSurface(textureSurface)
 			emit()
@@ -1131,10 +1166,14 @@ class MainActivity : FlutterActivity() {
 			player.playWhenReady = arguments["autoPlay"] as? Boolean ?: true
 			resumeHandled = false
 			resumedPositionMilliseconds = 0L
-			width = (arguments["width"] as? Number)?.toInt() ?: 0
-			height = (arguments["height"] as? Number)?.toInt() ?: 0
-			rotationDegrees = (arguments["rotationDegrees"] as? Number)?.toInt() ?: 0
-			updateVideoOutputSize(width, height)
+			if (player.currentMediaItem?.mediaId != path) {
+				width = 0
+				height = 0
+				rotationDegrees = 0
+			}
+			renderedFirstFrame = false
+			surfaceRecoveryAttempted = false
+			videoPlayerHandler.removeCallbacks(firstFrameRecovery)
 			player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
 				.clearOverridesOfType(C.TRACK_TYPE_TEXT)
 				.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
@@ -1258,6 +1297,7 @@ class MainActivity : FlutterActivity() {
 
 		fun release() {
 			videoPlayerHandler.removeCallbacks(positionUpdate)
+			videoPlayerHandler.removeCallbacks(firstFrameRecovery)
 			player.removeListener(this)
 			if (isServicePlayer) {
 				audioPlaybackPlatformChannel?.stopVideoPlayback()
@@ -1490,20 +1530,10 @@ class MainActivity : FlutterActivity() {
 		applyApplicationNightMode(darkTheme)
 		setTheme(if (darkTheme) R.style.LaunchThemeDark else R.style.LaunchThemeLight)
 		super.onCreate(savedInstanceState)
-		lastConfigurationOrientation = resources.configuration.orientation
-	}
-
-	override fun onConfigurationChanged(newConfig: Configuration) {
-		super.onConfigurationChanged(newConfig)
-		if (lastConfigurationOrientation != newConfig.orientation) {
-			lastConfigurationOrientation = newConfig.orientation
-			if (activityResumed) activeVideoPlayer?.refreshVideoSurface()
-		}
 	}
 
 	override fun onResume() {
 		super.onResume()
-		activityResumed = true
 		activeVideoPlayer?.resumeToForeground()
 		val pending = pendingApkInstall ?: return
 		if (!pending.awaitingSettingsReturn) return
@@ -1791,9 +1821,6 @@ class MainActivity : FlutterActivity() {
 								sessionId = sessionId,
 								textureEntry = textureEntry,
 								path = path,
-								initialWidth = (arguments["width"] as? Number)?.toInt(),
-								initialHeight = (arguments["height"] as? Number)?.toInt(),
-								initialRotation = (arguments["rotationDegrees"] as? Number)?.toInt() ?: 0,
 								initialResumePositionMilliseconds =
 									(arguments["resumePositionMilliseconds"] as? Number)?.toLong() ?: 0L,
 								initialAutoPlay = arguments["autoPlay"] as? Boolean ?: true,
@@ -2336,7 +2363,6 @@ class MainActivity : FlutterActivity() {
 	}
 
 	override fun onPause() {
-		activityResumed = false
 		activeVideoPlayer?.pauseForBackground()
 		super.onPause()
 	}

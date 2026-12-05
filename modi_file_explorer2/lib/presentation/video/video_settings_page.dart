@@ -211,6 +211,29 @@ class VideoSettingsPage extends ConsumerWidget {
             title: const Text('Player'),
             initiallyExpanded: openPlayerSection,
             children: [
+              _SettingsDropdownRow<VideoPlayerOrientation>(
+                title: 'Playback orientation',
+                value: settings.playerOrientation,
+                items: const [
+                  DropdownMenuItem(
+                    value: VideoPlayerOrientation.defaultOrientation,
+                    child: Text('Default'),
+                  ),
+                  DropdownMenuItem(
+                    value: VideoPlayerOrientation.landscape,
+                    child: Text('Landscape'),
+                  ),
+                  DropdownMenuItem(
+                    value: VideoPlayerOrientation.portrait,
+                    child: Text('Portrait'),
+                  ),
+                ],
+                onChanged: (value) {
+                  if (value != null) {
+                    update(settings.copyWith(playerOrientation: value));
+                  }
+                },
+              ),
               SwitchListTile.adaptive(
                 title: const Text('Allow background audio'),
                 value: settings.allowBackgroundAudio,

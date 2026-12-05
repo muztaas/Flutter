@@ -26,6 +26,10 @@ import '../video/video_playlist_page.dart';
 
 const double _playlistPortraitWidthFactor = 0.5;
 const double _playlistLandscapeWidthFactor = 0.4;
+const double _playerBottomControlsPadding = 4;
+const double _playerBottomActionRowHeight = 44;
+const double _playerProgressRowHeight = 48;
+const double _gestureIndicatorGap = 10;
 
 const Duration _controlsHideDelay = Duration(seconds: 4);
 const Duration _systemBarsHideDelay = Duration(seconds: 4);
@@ -92,7 +96,6 @@ class _VideoPlayerPageState extends ConsumerState<VideoPlayerPage>
   Future<void>? _longPressSpeedTask;
   final Map<int, Offset> _activePointers = {};
   bool _orientationReady = false;
-  bool _orientationChosen = false;
   bool _orientationTransitioning = false;
   bool _entryOrientationCaptured = false;
   bool _appIsBackgrounded = false;
@@ -144,6 +147,7 @@ class _VideoPlayerPageState extends ConsumerState<VideoPlayerPage>
   bool _lastObservedPlaying = false;
   bool _gestureVolumeBrightnessInitialized = false;
   bool _startVideoOnOpening = true;
+  VideoPlayerOrientation _playerOrientation = VideoPlayerOrientation.landscape;
   bool _allowBackgroundAudio = false;
   bool _playNextVideoAutomatically = false;
   VideoPlaylistEndBehavior _playlistEndBehavior =
@@ -237,16 +241,13 @@ class _VideoPlayerPageState extends ConsumerState<VideoPlayerPage>
           settings.askToSavePlaylistWhenEndsOrClosed;
       _returnToVideoListAfterPlaying = settings.returnToVideoListAfterPlaying;
       _resumeMode = settings.resumeMode;
-      final information = _currentItem.knownInformation;
-      if (information?.width != null && information?.height != null) {
-        await _applyOrientation(
-          information!.width!,
-          information.height!,
-          information.rotationDegrees,
-        );
-        if (!mounted) return;
-        setState(() => _orientationReady = true);
+      _playerOrientation = settings.playerOrientation;
+      if (!await _waitForPlayerToBecomeVisible()) return;
+      if (!mounted || _exitPending) return;
+      if (_playerOrientation != VideoPlayerOrientation.defaultOrientation) {
+        await _applyConfiguredOrientation();
       }
+      if (!mounted) return;
       final savedPlaylist = _activePlaylist;
       final currentVideo = _currentItem.videoFile;
       final playlistPosition =
@@ -285,6 +286,13 @@ class _VideoPlayerPageState extends ConsumerState<VideoPlayerPage>
         expectedPath: _currentItem.path,
       );
       if (!mounted) return;
+      if (_playerOrientation == VideoPlayerOrientation.defaultOrientation) {
+        final videoState = await _waitForVideoDimensions(
+          expectedPath: _currentItem.path,
+        );
+        if (!mounted) return;
+        await _applyConfiguredOrientation(videoState: videoState);
+      }
       if (askToResume) {
         await WidgetsBinding.instance.endOfFrame;
         final shouldResume = await _askWhetherToResume(
@@ -375,18 +383,9 @@ class _VideoPlayerPageState extends ConsumerState<VideoPlayerPage>
     }
     final subtitleCueChanged = state.subtitleCueText != _lastSubtitleCueText;
     _lastSubtitleCueText = state.subtitleCueText;
-    final orientationChanged = state.hasVideoSize && !_orientationChosen;
-    if (orientationChanged) {
-      await _applyOrientation(state.width, state.height, state.rotationDegrees);
-      if (!mounted) return;
-      _orientationReady = true;
-    }
     if (_displayPosition != state.position) _playlistStateSaved = false;
     _displayPosition = state.position;
-    if (_controlsVisible ||
-        orientationChanged ||
-        subtitleCueChanged ||
-        state.error != null) {
+    if (_controlsVisible || subtitleCueChanged || state.error != null) {
       setState(() {
         if (state.error != null) {
           _controlsVisible = true;
@@ -553,22 +552,87 @@ class _VideoPlayerPageState extends ConsumerState<VideoPlayerPage>
     }
   }
 
-  Future<void> _applyOrientation(int width, int height, int rotation) async {
+  Future<bool> _waitForPlayerToBecomeVisible() async {
+    final animation = ModalRoute.of(context)?.animation;
+    if (animation == null || animation.status == AnimationStatus.completed) {
+      return true;
+    }
+
+    final completer = Completer<bool>();
+    var transitionStarted = animation.status != AnimationStatus.dismissed;
+    late final AnimationStatusListener listener;
+    listener = (status) {
+      if (status == AnimationStatus.forward ||
+          status == AnimationStatus.reverse) {
+        transitionStarted = true;
+      }
+      if (status == AnimationStatus.completed) {
+        completer.complete(true);
+      } else if (status == AnimationStatus.dismissed && transitionStarted) {
+        completer.complete(false);
+      }
+    };
+    animation.addStatusListener(listener);
+    if (animation.status == AnimationStatus.completed) {
+      animation.removeStatusListener(listener);
+      return true;
+    }
+    try {
+      return await completer.future;
+    } finally {
+      animation.removeStatusListener(listener);
+    }
+  }
+
+  Future<VideoPlayerState> _waitForVideoDimensions({
+    required String expectedPath,
+  }) async {
+    bool hasVideoDimensions(VideoPlayerState state) =>
+        state.error != null ||
+        (state.currentPath == expectedPath && state.hasVideoSize);
+
+    final currentState = _controller.state;
+    if (hasVideoDimensions(currentState)) return currentState;
+    return _controller.states
+        .firstWhere(hasVideoDimensions)
+        .timeout(
+          const Duration(seconds: 2),
+          onTimeout: () => _controller.state,
+        );
+  }
+
+  Future<void> _applyConfiguredOrientation({
+    VideoPlayerState? videoState,
+  }) async {
     if (_exitPending || _appIsBackgrounded) return;
     if (_manualOrientationOverride) {
-      _orientationChosen = true;
       if (mounted) setState(() => _orientationReady = true);
       return;
     }
-    final displayedWidth = rotation % 180 == 0 ? width : height;
-    final displayedHeight = rotation % 180 == 0 ? height : width;
-    final targetOrientation = displayedWidth > displayedHeight
-        ? Orientation.landscape
-        : Orientation.portrait;
-    _orientationChosen = true;
-    if (displayedWidth == displayedHeight) {
-      if (mounted) setState(() => _orientationReady = true);
-      return;
+    final Orientation targetOrientation;
+    if (_playerOrientation == VideoPlayerOrientation.landscape) {
+      targetOrientation = Orientation.landscape;
+    } else if (_playerOrientation == VideoPlayerOrientation.portrait) {
+      targetOrientation = Orientation.portrait;
+    } else {
+      final information = _currentItem.knownInformation;
+      final hasVideoSize =
+          videoState?.currentPath == _currentItem.path &&
+          videoState?.hasVideoSize == true;
+      final width = hasVideoSize ? videoState!.width : information?.width;
+      final height = hasVideoSize ? videoState!.height : information?.height;
+      if (width == null || height == null || width == height) {
+        targetOrientation = MediaQuery.orientationOf(context);
+      } else {
+        final rotationDegrees = hasVideoSize
+            ? videoState!.rotationDegrees
+            : information!.rotationDegrees;
+        final displayedWidth = rotationDegrees % 180 == 0 ? width : height;
+        final displayedHeight = rotationDegrees % 180 == 0 ? height : width;
+        targetOrientation = displayedWidth > displayedHeight
+            ? Orientation.landscape
+            : Orientation.portrait;
+      }
     }
     final orientations = targetOrientation == Orientation.landscape
         ? const [
@@ -577,7 +641,15 @@ class _VideoPlayerPageState extends ConsumerState<VideoPlayerPage>
           ]
         : const [DeviceOrientation.portraitUp];
     if (MediaQuery.orientationOf(context) == targetOrientation) {
-      if (mounted) setState(() => _orientationReady = true);
+      await SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+      _orientationRestored = false;
+      await SystemChrome.setPreferredOrientations(orientations);
+      if (mounted && !_closing) {
+        setState(() {
+          _orientationReady = true;
+          _orientationTransitioning = false;
+        });
+      }
       return;
     }
     if (mounted) setState(() => _orientationTransitioning = true);
@@ -639,7 +711,6 @@ class _VideoPlayerPageState extends ConsumerState<VideoPlayerPage>
       _playlistStateSaved = false;
       _playbackMarked = false;
       _expandedVideoName = false;
-      _orientationChosen = false;
       _orientationReady = false;
       _displayPosition = Duration.zero;
       _resumeMessageShown = false;
@@ -655,15 +726,10 @@ class _VideoPlayerPageState extends ConsumerState<VideoPlayerPage>
       _lastSubtitleCueText = null;
     });
     try {
-      final information = _currentItem.knownInformation;
-      if (information?.width != null && information?.height != null) {
-        await _applyOrientation(
-          information!.width!,
-          information.height!,
-          information.rotationDegrees,
-        );
-        if (mounted) setState(() => _orientationReady = true);
+      if (_playerOrientation != VideoPlayerOrientation.defaultOrientation) {
+        await _applyConfiguredOrientation();
       }
+      if (!mounted) return;
       final savedPosition =
           await widget.onResumePosition?.call(_currentItem) ?? Duration.zero;
       final askToResume =
@@ -692,6 +758,13 @@ class _VideoPlayerPageState extends ConsumerState<VideoPlayerPage>
         expectedPath: _currentItem.path,
       );
       if (!mounted) return;
+      if (_playerOrientation == VideoPlayerOrientation.defaultOrientation) {
+        final videoState = await _waitForVideoDimensions(
+          expectedPath: _currentItem.path,
+        );
+        if (!mounted) return;
+        await _applyConfiguredOrientation(videoState: videoState);
+      }
       if (askToResume) {
         await WidgetsBinding.instance.endOfFrame;
         final shouldResume = await _askWhetherToResume(
@@ -2814,8 +2887,11 @@ class _VideoPlayerPageState extends ConsumerState<VideoPlayerPage>
 
   Widget _buildVideo(VideoPlayerState state) {
     final textureId = state.textureId;
-    if (!_orientationReady || textureId == null || !state.hasVideoSize) {
+    if (!_orientationReady || textureId == null) {
       return const ColoredBox(color: Colors.black);
+    }
+    if (!state.hasVideoSize) {
+      return SizedBox.expand(child: Texture(textureId: textureId));
     }
     final quarterTurns = (state.rotationDegrees % 360) ~/ 90;
     final video = RotatedBox(
@@ -3361,6 +3437,57 @@ class _VideoPlayerPageState extends ConsumerState<VideoPlayerPage>
     );
   }
 
+  Widget _buildGestureIndicator(
+    String message,
+    TextScaler scaler, {
+    required bool progressBarVisible,
+  }) {
+    final isPortrait =
+        MediaQuery.orientationOf(context) == Orientation.portrait;
+    final bottom =
+        MediaQuery.paddingOf(context).bottom +
+        _playerBottomControlsPadding +
+        _playerBottomActionRowHeight;
+    final indicator = IgnorePointer(
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: Colors.black.withValues(alpha: 0.62),
+          borderRadius: BorderRadius.circular(12),
+        ),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
+          child: Text(
+            message,
+            style: TextStyle(
+              color: Colors.white,
+              fontSize: scaler.scale(18),
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+        ),
+      ),
+    );
+
+    if (!isPortrait && !progressBarVisible) {
+      return Positioned(
+        left: 0,
+        right: 0,
+        bottom: bottom + _playerProgressRowHeight / 2,
+        child: FractionalTranslation(
+          translation: const Offset(0, -0.5),
+          child: Center(child: indicator),
+        ),
+      );
+    }
+
+    return Positioned(
+      left: 0,
+      right: 0,
+      bottom: bottom + _playerProgressRowHeight + _gestureIndicatorGap,
+      child: Center(child: indicator),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final controller = ref.watch(
@@ -3466,29 +3593,10 @@ class _VideoPlayerPageState extends ConsumerState<VideoPlayerPage>
                   ),
                 ),
               if (gestureIndicator != null)
-                Center(
-                  child: IgnorePointer(
-                    child: DecoratedBox(
-                      decoration: BoxDecoration(
-                        color: Colors.black.withValues(alpha: 0.62),
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 18,
-                          vertical: 12,
-                        ),
-                        child: Text(
-                          gestureIndicator,
-                          style: TextStyle(
-                            color: Colors.white,
-                            fontSize: scaler.scale(18),
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
+                _buildGestureIndicator(
+                  gestureIndicator,
+                  scaler,
+                  progressBarVisible: _controlsVisible && error == null,
                 ),
               if (_controlsVisible)
                 Positioned.fill(
